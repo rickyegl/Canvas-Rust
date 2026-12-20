@@ -38,6 +38,12 @@ with sync_playwright() as p:
     };
     """)
     page.add_init_script(path=ASSETS / "injected.js")
+    page.goto("https://tauri.localhost/")
+    page.locator("#continue").wait_for()
+    page.wait_for_function("calls.includes('resume_session') && calls.includes('list_accounts')")
+    assert page.locator("h1").inner_text() == "Open your courses"
+    page.click("#continue")
+    assert page.evaluate("calls.includes('start_sso')")
     page.goto("https://tauri.localhost/#manage")
     page.locator("#list button").first.wait_for()
     assert "Test Student" in page.locator("#list").inner_text()
@@ -77,6 +83,14 @@ with sync_playwright() as p:
     page.goto(BASE+"/courses/4/quizzes/2")
     page.evaluate("window.flag=true;"+change)
     page.wait_for_timeout(900)
+    assert page.evaluate("window.flag")
+    dialogs = []
+    def dismiss_refresh(dialog):
+        dialogs.append(dialog.message)
+        dialog.dismiss()
+    page.on("dialog", dismiss_refresh)
+    page.evaluate("testShadow.getElementById('pill').click()")
+    assert dialogs and "Unsaved work" in dialogs[0]
     assert page.evaluate("window.flag")
     assert not errors,errors
     b.close()

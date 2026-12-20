@@ -66,6 +66,8 @@ python -m playwright install chromium
 python tests/webview.py
 ```
 
+For a standalone APK, keep the default Cargo feature `custom-protocol` enabled. This serves the sign-in page from the app even in a debug build. The mobile development proxy needs a running dev server. Before sharing an ARM64 APK, run `python tests/standalone_apk.py path/to/app.apk` to check for the accidental inclusion of that proxy.
+
 The Chromium test uses local mocks. Set CHROMIUM to an existing executable if preferred. After building the ARM64 debug flavor, `bash scripts/verify-android.sh` compares the compiled Kotlin JNI descriptor with the exported native symbol.
 
 The latency example records SQLite open, first lookup after reopening, and 1,000 warm lookups per synthetic asset size. It does not flush the OS page cache. On a real device, populate a route, fully exit, reopen it with the same session and check whether the pill reports an archive hit below 5 ms. For end-to-end navigation, record navigation start through first visible content separately with Edge or Chrome WebView developer tools. The pill excludes process launch, cookie access, IPC, WebView response construction, parsing, network and painting. Sub-5 ms app launch or rendering is not guaranteed.

@@ -80,6 +80,9 @@ fn policy() {
     }
     for seg in [
         "quizzes",
+        "quizzes/8/questions",
+        "quiz_submissions/74/questions",
+        "assignments/1/submissions/self",
         "submissions",
         "gradebook",
         "conversations",
@@ -115,6 +118,8 @@ fn gql() {
         r#"{"query":"subscription S { x }"}"#,
         r#"{"query":"query Q { me } mutation M { x }"}"#,
         r#"{"query":"{x: submissions { id }}"}"#,
+        r#"{"query":"{ course { x: quizzes { id } } }"}"#,
+        r#"{"query":"query Q { me { ...Hidden } } fragment Hidden on User { quizSubmissions { id } }"}"#,
         "{}",
         "[]",
         "bad",

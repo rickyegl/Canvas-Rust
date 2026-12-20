@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "canvas-instant"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "canvas-cache-core",
  "serde",

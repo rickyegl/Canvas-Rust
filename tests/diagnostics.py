@@ -19,7 +19,7 @@ def diagnostics(action):
     if op == "begin":
         seq = len(history) + 1
         history.append(dict(id=seq, page=action["page"], sample={}, activity={},
-                            document=dict(archive=True, prefetch="Unsupported", warm="Served") if action["page"]=="Calendar" else None))
+                            document=dict(archive=True, source="SQLite", scope="Account") if action["page"]=="Calendar" else None))
         if armed:
             pinned = seq
         recording = armed
@@ -109,8 +109,8 @@ with sync_playwright() as p:
     tap("pill")
     tap("devtools")
     wait_text("tools-body","Tap → first content")
-    wait_text("tools-body","Prepared in memory")
-    wait_text("tools-body","Unsupported")
+    wait_text("tools-body","SQLite")
+    wait_text("tools-body","Account")
     if os.getenv("DIAG_SCREEN"):
         page.screenshot(path=os.environ["DIAG_SCREEN"])
     tap("tab-network")
@@ -118,7 +118,7 @@ with sync_playwright() as p:
     tap("tab-console")
     wait_text("tools-body","TypeError")
     tap("tab-cache")
-    wait_text("tools-body","Browser cookie required")
+    wait_text("tools-body","Live cookie responses")
     assert SECRET not in page.evaluate("shadow.textContent")
     tap("tools-pinned")
     wait_text("tools-note","Recording copied")
@@ -129,7 +129,7 @@ with sync_playwright() as p:
     assert json.loads(a)["recording"]["page"]=="Calendar" and "history" not in json.loads(a)
     assert json.loads(a)["recording"]["tapToFirstContent"] is not None
     recording = json.loads(a)["recording"]
-    assert recording["document"] == {"archive":True, "prefetch":"Unsupported", "warm":"Served"}
+    assert recording["document"] == {"archive":True, "source":"SQLite", "scope":"Account"}
     assert recording["sample"]["transferBytes"] is not None
     assert {"requestStart","responseEnd","prefetched"} <= recording["sample"].keys()
     data=json.loads(b)

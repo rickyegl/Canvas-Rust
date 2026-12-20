@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub enum Page {
     Dashboard,
     Calendar,
@@ -75,8 +75,8 @@ pub enum Action {
 #[derive(Clone, Copy, Serialize)]
 struct Document {
     archive: bool,
-    prefetch: &'static str,
-    warm: &'static str,
+    source: &'static str,
+    scope: &'static str,
 }
 #[derive(Clone, Copy, Serialize)]
 struct Record {
@@ -132,27 +132,21 @@ pub struct Diagnostics {
 impl Diagnostics {
     // A main-frame decision precedes document_start. Consume it once and
     // discard it if the page changed (for example a redirect during login).
-    pub fn page_decision(&self, calendar: bool, archive: bool, state: i32, warm: &'static str) {
-        let page = if calendar {
-            Page::Calendar
-        } else {
-            Page::Dashboard
-        };
-        let prefetch = match state {
-            0 => "Cold",
-            1 => "Pending",
-            2 => "Ready",
-            3 => "Declined",
-            4 => "Unsupported",
-            5 => "Expired",
-            _ => "Unknown",
+    pub fn page_decision(&self, path: &str, source: &'static str, account: bool) {
+        let page = match path.trim_end_matches('/') {
+            "" => Page::Dashboard,
+            "/calendar" => Page::Calendar,
+            "/courses" => Page::Courses,
+            s if s.contains("/assignments") => Page::Assignments,
+            s if s.starts_with("/courses/") => Page::Course,
+            _ => Page::Other,
         };
         self.history.lock().pending = Some((
             page,
             Document {
-                archive,
-                prefetch,
-                warm,
+                archive: source == "SQLite",
+                source,
+                scope: if account { "Account" } else { "Session" },
             },
         ));
     }
@@ -225,11 +219,11 @@ impl Diagnostics {
                     h.records.pop_front();
                 }
                 let activity = self.counts(h.baseline.unwrap_or_default());
-                let document = match (page, h.pending.take()) {
-                    (Page::Calendar, Some((Page::Calendar, doc)))
-                    | (Page::Dashboard, Some((Page::Dashboard, doc))) => Some(doc),
-                    _ => None,
-                };
+                let document = h
+                    .pending
+                    .take()
+                    .filter(|(p, _)| *p == page)
+                    .map(|(_, doc)| doc);
                 h.records.push_back(Record {
                     document,
                     id,
@@ -312,21 +306,21 @@ mod tests {
             let report = d.run(Action::Read);
             report["history"].as_array().unwrap().last().unwrap()["document"].clone()
         };
-        d.page_decision(true, false, 2, "Cold");
+        d.page_decision("/calendar", "Network", false);
         assert_eq!(
             begin(Page::Calendar),
-            json!({"archive":false,"prefetch":"Ready","warm":"Cold"})
+            json!({"archive":false,"source":"Network","scope":"Session"})
         );
         assert!(begin(Page::Calendar).is_null());
-        d.page_decision(true, false, 1, "Cold");
+        d.page_decision("/calendar", "Network", false);
         assert!(begin(Page::Dashboard).is_null());
         assert!(begin(Page::Calendar).is_null());
-        d.page_decision(false, true, 4, "Served");
+        d.page_decision("/", "SQLite", true);
         assert_eq!(
             begin(Page::Dashboard),
-            json!({"archive":true,"prefetch":"Unsupported","warm":"Served"})
+            json!({"archive":true,"source":"SQLite","scope":"Account"})
         );
-        d.page_decision(false, true, 0, "Expired");
+        d.page_decision("/", "SQLite", false);
         d.reset();
         assert!(begin(Page::Dashboard).is_null());
     }

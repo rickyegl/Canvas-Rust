@@ -1,6 +1,6 @@
 use crate::{diff::Entry, Route};
 use anyhow::{ensure, Result};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::{
@@ -27,6 +27,7 @@ impl Default for Limits {
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
     pub ui_bytes: u64,
+    pub saved_pages: u64,
     pub api_bytes: u64,
     pub active: Option<String>,
     pub pending: Option<String>,
@@ -35,7 +36,7 @@ pub struct Stats {
     pub misses: u64,
     pub last_hit_us: u64,
 }
-// Retain immutable asset buffers only. Each lookup still checks the SQLite row and
+// Retain hot HTML and immutable asset buffers. Each lookup still checks the SQLite row and
 // its hash. Evictions, overwrites and external changes therefore take effect immediately.
 #[derive(Default)]
 struct Buffers {
@@ -45,7 +46,7 @@ struct Buffers {
 impl Buffers {
     fn remember(&mut self, key: &str, data: bytes::Bytes, digest: &str) {
         const MAX: usize = 16 * 1024 * 1024;
-        if data.len() < 128 * 1024 || data.len() > MAX {
+        if data.is_empty() || data.len() > MAX {
             return;
         }
         if let Some((old, _, _)) = self.items.remove(key) {
@@ -69,10 +70,13 @@ impl Buffers {
             .insert(key.to_string(), (data, digest.to_owned(), now()));
     }
 }
+#[derive(Default, Clone, serde::Deserialize, Serialize)]
+struct Binding {
+    account: String,
+    sessions: Vec<String>,
+}
 pub struct Archive {
-    // Calendar HTML can embed a private iCal feed URL and selected calendars.
-    // Keep one short-lived shell in memory, never in the persistent UI archive.
-    calendar: Mutex<Option<(String, std::time::Instant, Entry)>>,
+    binding: RwLock<Binding>,
     buffers: Mutex<Buffers>,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
@@ -131,7 +135,11 @@ impl Archive {
             .query_row("SELECT 1 FROM entries LIMIT 1", [], |_| Ok(()))
             .optional()?;
         Ok(Self {
-            calendar: Mutex::default(),
+            binding: RwLock::new(
+                meta(&reader, "binding")?
+                    .and_then(|v| serde_json::from_str(&v).ok())
+                    .unwrap_or_default(),
+            ),
             buffers: Mutex::default(),
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
@@ -151,7 +159,7 @@ impl Archive {
         let cached = self.buffers.lock().items.get(key).cloned();
         let row = {
             let db = self.reader.lock();
-            let mut stmt=db.prepare_cached("SELECT headers_json, CASE WHEN tier='ui_asset' AND body_hash=?2 THEN NULL ELSE body END,body_hash,ui_version,tier FROM entries WHERE cache_key=?1")?;
+            let mut stmt=db.prepare_cached("SELECT headers_json, CASE WHEN tier IN ('ui_asset','ui_html') AND body_hash=?2 THEN NULL ELSE body END,body_hash,ui_version,tier FROM entries WHERE cache_key=?1")?;
             stmt.query_row(params![key, cached.as_ref().map(|c| &c.1)], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -168,7 +176,7 @@ impl Archive {
                 Some(v) => bytes::Bytes::from(v),
                 None => cached.ok_or_else(|| anyhow::anyhow!("missing buffer"))?.0,
             };
-            if tier == "ui_asset" && body.len() >= 128 * 1024 {
+            if tier == "ui_html" || (tier == "ui_asset" && body.len() >= 128 * 1024) {
                 self.buffers.lock().remember(key, body.clone(), &digest);
             }
             let headers = serde_json::from_str(&json)?;
@@ -188,21 +196,83 @@ impl Archive {
             Ok(None)
         }
     }
-    pub(crate) fn calendar(&self, key: &str) -> Option<Entry> {
-        let mut slot = self.calendar.lock();
-        let (stored, time, entry) = slot.as_ref()?;
-        if stored != key || time.elapsed() >= Duration::from_secs(300) {
-            *slot = None;
-            return None;
+    pub(crate) fn account(&self, session: &str) -> Option<String> {
+        let b = self.binding.read();
+        b.sessions
+            .iter()
+            .any(|s| s == session)
+            .then(|| b.account.clone())
+    }
+    // Hashes only. A new browser cookie cannot select an account on its own.
+    pub(crate) fn bind(
+        &self,
+        epoch: u64,
+        account: &str,
+        session: &str,
+        refreshed: Option<&str>,
+    ) -> Result<u64> {
+        let mut w = self.writer.lock();
+        ensure!(epoch == self.generation(), "invalidated");
+        let mut b = self.binding.write();
+        let switching = !b.account.is_empty() && b.account != account;
+        let mut next = if switching {
+            Binding::default()
+        } else {
+            b.clone()
+        };
+        next.account = account.into();
+        for key in std::iter::once(session).chain(refreshed) {
+            if !next.sessions.iter().any(|s| s == key) {
+                next.sessions.push(key.to_owned());
+            }
         }
-        Some(entry.clone())
+        if next.sessions.len() > 16 {
+            next.sessions.drain(..next.sessions.len() - 16);
+        }
+        if next.sessions == b.sessions && !switching {
+            return Ok(epoch);
+        }
+        let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if switching {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.buffers.lock() = Buffers::default();
+            self.touches.lock().clear();
+            tx.execute("DELETE FROM entries", [])?;
+            tx.execute(
+                "DELETE FROM meta WHERE key IN ('active_ui_version','pending_ui_version')",
+                [],
+            )?;
+        } else if !b.sessions.iter().any(|s| s == session) {
+            // Promote only rows that were fetched with this exact live session.
+            let prefix = format!("{session}:");
+            tx.execute("UPDATE OR IGNORE entries SET cache_key=?1 || substr(cache_key,length(?2)+1) WHERE cache_key GLOB ?3",
+                params![format!("{account}:"),prefix,format!("{prefix}*")])?;
+            tx.execute(
+                "DELETE FROM entries WHERE cache_key GLOB ?1",
+                [format!("{prefix}*")],
+            )?;
+        }
+        set(&tx, "binding", &serde_json::to_string(&next)?)?;
+        tx.commit()?;
+        *b = next;
+        Ok(self.generation())
     }
     fn evict(tx: &Transaction<'_>, ui: bool, budget: u64) -> Result<()> {
-        let mut size = total(tx, ui)?;
+        // Durable HTML is outside the asset/API LRU budgets.
+        let mut size = if ui {
+            tx.query_row(
+                "SELECT COALESCE(SUM(byte_size),0) FROM entries WHERE tier='ui_asset'",
+                [],
+                |r| r.get::<_, u64>(0),
+            )?
+        } else {
+            total(tx, false)?
+        };
         if size <= budget {
             return Ok(());
         }
-        let mut stmt=tx.prepare("SELECT cache_key,byte_size FROM entries WHERE (tier IN ('ui_html','ui_asset'))=?1 ORDER BY last_accessed_at,rowid")?;
+        let mut stmt=tx.prepare("SELECT cache_key,byte_size FROM entries WHERE tier!='ui_html' AND (tier='ui_asset')=?1 ORDER BY last_accessed_at,rowid")?;
         let mut remove = vec![];
         let mut rows = stmt.query([ui])?;
         while let Some(row) = rows.next()? {
@@ -239,16 +309,11 @@ impl Archive {
         let ui = route.tier.ui();
         let budget = if ui { self.limits.ui } else { self.limits.api };
         ensure!(
-            entry.body.len() as u64 <= budget,
+            route.tier == crate::Tier::UiHtml || entry.body.len() as u64 <= budget,
             "entry exceeds tier budget"
         );
         let mut w = self.writer.lock();
         ensure!(epoch == self.generation(), "invalidated request");
-        if route.calendar() {
-            *self.calendar.lock() =
-                Some((key.to_owned(), std::time::Instant::now(), entry.clone()));
-            return Ok(false);
-        }
         let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let old: Option<(String, String)> = tx
             .query_row(
@@ -300,6 +365,11 @@ impl Archive {
         let c = self.reader.lock();
         Ok(Stats {
             ui_bytes: total(&c, true)?,
+            saved_pages: c.query_row(
+                "SELECT COUNT(*) FROM entries WHERE tier='ui_html'",
+                [],
+                |row| row.get(0),
+            )?,
             api_bytes: total(&c, false)?,
             active: meta(&c, "active_ui_version")?,
             pending: meta(&c, "pending_ui_version")?,
@@ -316,11 +386,10 @@ impl Archive {
             &serde_json::json!({"smart":smart}).to_string(),
         )
     }
-    fn invalidate(&self, sql: &str, course: Option<&str>, ui: bool) -> Result<()> {
+    fn invalidate(&self, sql: &str, course: Option<&str>, ui: bool, reset: bool) -> Result<()> {
         let mut w = self.writer.lock();
         let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
         *self.buffers.lock() = Buffers::default();
-        *self.calendar.lock() = None;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.flush(&tx)?;
@@ -328,6 +397,10 @@ impl Archive {
             tx.execute(sql, [course])?;
         } else {
             tx.execute(sql, [])?;
+        }
+        if reset {
+            *self.binding.write() = Binding::default();
+            tx.execute("DELETE FROM meta WHERE key='binding'", [])?;
         }
         if ui {
             tx.execute(
@@ -344,12 +417,14 @@ impl Archive {
             "DELETE FROM entries WHERE course_id=?1 OR (tier='api_graphql' AND course_id IS NULL)",
             Some(id),
             false,
+            false,
         )
     }
     pub fn clear_api(&self) -> Result<()> {
         self.invalidate(
             "DELETE FROM entries WHERE tier IN ('api_rest','api_graphql')",
             None,
+            false,
             false,
         )
     }
@@ -358,10 +433,11 @@ impl Archive {
             "DELETE FROM entries WHERE tier IN ('ui_html','ui_asset')",
             None,
             true,
+            false,
         )
     }
     pub fn clear_all(&self) -> Result<()> {
-        self.invalidate("DELETE FROM entries", None, true)
+        self.invalidate("DELETE FROM entries", None, true, true)
     }
     pub fn activate_update(&self) -> Result<()> {
         let mut w = self.writer.lock();
@@ -369,7 +445,6 @@ impl Archive {
         let v = meta(&tx, "pending_ui_version")?
             .ok_or_else(|| anyhow::anyhow!("no pending version"))?;
         *self.buffers.lock() = Buffers::default();
-        *self.calendar.lock() = None;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         tx.execute(

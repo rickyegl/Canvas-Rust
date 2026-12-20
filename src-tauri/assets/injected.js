@@ -395,6 +395,7 @@
       (s.active?.slice(0, 8) || "—") +
       "  ·  " +
       size(s.uiBytes) +
+      "\nSaved pages  ·  " + (s.savedPages ?? 0) +
       "\nAPI  ·  " +
       size(s.apiBytes) +
       "\n" +

@@ -13,66 +13,54 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     sync::{atomic::Ordering::Relaxed, Arc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{broadcast, OnceCell, Semaphore};
 
-#[cfg(any(test, target_os = "android"))]
-mod navigation;
-
-// Decline any session deletion. A background request has a private cookie
-// snapshot, never a cookie jar. Normal refresh headers are discarded entirely.
 fn deletes_session(h: &HeaderMap) -> bool {
     h.get_all(SET_COOKIE).iter().any(|header| {
         let Ok(raw) = header.to_str() else {
             return true;
         };
-        let mut parts = raw.split(';').map(str::trim);
-        let Some((name, value)) = parts.next().and_then(|s| s.split_once('=')) else {
-            return true;
-        };
-        matches!(
-            name,
-            "canvas_session"
-                | "__Host-canvas_session"
-                | "_normandy_session"
-                | "_legacy_normandy_session"
-        ) && (value.trim_matches('"').is_empty()
-            || parts.any(|p| {
-                p.split_once('=').is_some_and(|(key, value)| {
-                    (key.eq_ignore_ascii_case("max-age")
-                        && value.parse::<i64>().is_ok_and(|v| v <= 0))
-                        || (key.eq_ignore_ascii_case("expires")
-                            && httpdate::parse_http_date(value)
-                                .map_or(true, |date| date <= std::time::SystemTime::now()))
-                })
-            }))
+        deletes_session_line(raw)
     })
 }
-
-type Miss = Arc<OnceCell<Option<Entry>>>;
-#[derive(Default)]
-struct ColdReads {
-    active: HashMap<(u64, String), Miss>,
-    // If a response needs the browser (e.g. Set-Cookie), avoid probing
-    // it with reqwest on every visit. Scope by session and cache epoch.
-    bypass: HashMap<(u64, String), Instant>,
+fn deletes_session_line(raw: &str) -> bool {
+    let mut parts = raw.split(';').map(str::trim);
+    let Some((name, value)) = parts.next().and_then(|s| s.split_once('=')) else {
+        return true;
+    };
+    matches!(
+        name,
+        "canvas_session"
+            | "__Host-canvas_session"
+            | "_normandy_session"
+            | "_legacy_normandy_session"
+    ) && (value.trim_matches('"').is_empty()
+        || parts.any(|p| {
+            p.split_once('=').is_some_and(|(key, value)| {
+                (key.eq_ignore_ascii_case("max-age") && value.parse::<i64>().is_ok_and(|v| v <= 0))
+                    || (key.eq_ignore_ascii_case("expires")
+                        && httpdate::parse_http_date(value)
+                            .map_or(true, |date| date <= std::time::SystemTime::now()))
+            })
+        }))
 }
 
-impl ColdReads {
-    fn remember(&mut self, key: (u64, String)) {
-        if self.bypass.len() >= 256 {
-            self.bypass.clear();
-        }
-        self.bypass.insert(key, Instant::now());
-    }
-    fn eligible(&self, key: &(u64, String)) -> bool {
-        self.bypass
-            .get(key)
-            .is_none_or(|time| time.elapsed() >= Duration::from_secs(90))
+// Cookies travel only with this live response. Concurrent waiters consume
+// the cookie list once. SQLite, response headers and diagnostics exclude it.
+#[derive(Clone)]
+pub struct Live {
+    pub entry: Entry,
+    cookies: Arc<Mutex<Vec<String>>>,
+    epoch: u64,
+}
+impl Live {
+    pub fn take_cookies(&self) -> Vec<String> {
+        std::mem::take(&mut *self.cookies.lock())
     }
 }
-
+type Miss = Arc<OnceCell<Option<Live>>>;
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -87,9 +75,7 @@ pub struct Engine {
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub(crate) client: Client,
     running: Mutex<HashSet<String>>,
-    cold: Mutex<ColdReads>,
-    #[cfg(any(test, target_os = "android"))]
-    prepared: Mutex<navigation::Pages>,
+    cold: Mutex<HashMap<(u64, String, String), Miss>>,
     asset_writes: Arc<Semaphore>,
     events: broadcast::Sender<Event>,
     #[cfg(test)]
@@ -100,19 +86,11 @@ pub struct Request {
     pub route: Route,
     pub epoch: u64,
     key: String,
+    session: String,
     cookie: String,
     headers: Headers,
 }
 impl Request {
-    // Canvas can send several date ranges at once. Only share a browser
-    // fallback decision, never cache keys, in-flight reads, or event data.
-    fn calendar_fallback(&self) -> Option<(u64, String)> {
-        if self.route.tier != Tier::ApiRest || self.route.url.path() != "/api/v1/calendar_events" {
-            return None;
-        }
-        let (scope, _) = self.key.split_once(':')?;
-        Some((self.epoch, format!("{scope}:calendar-needs-browser")))
-    }
     pub fn storage_key(&self) -> &str {
         &self.key
     }
@@ -137,8 +115,6 @@ impl Engine {
             client,
             running: Mutex::default(),
             cold: Mutex::default(),
-            #[cfg(any(test, target_os = "android"))]
-            prepared: Mutex::default(),
             asset_writes: Arc::new(Semaphore::new(4)),
             events: broadcast::channel(128).0,
             #[cfg(test)]
@@ -157,13 +133,16 @@ impl Engine {
             self.diagnostics.no_session.fetch_add(1, Relaxed);
             return None;
         };
-        let key = format!("{}:{}", scope, route.key());
+        let epoch = self.db.generation();
+        let owner = self.db.account(&scope).unwrap_or_else(|| scope.clone());
+        let key = format!("{}:{}", owner, route.key());
         Some(Request {
             route,
             key,
             cookie,
             headers,
-            epoch: self.db.generation(),
+            session: scope,
+            epoch,
         })
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -196,11 +175,12 @@ impl Engine {
     }
     pub fn lookup(&self, r: &Request) -> Result<Option<Entry>> {
         ensure!(self.db.generation() == r.epoch, "invalidated");
-        let entry = if r.route.calendar() {
-            self.db.calendar(&r.key)
-        } else {
-            self.db.get(&r.key)?
-        };
+        let key = self
+            .db
+            .account(&r.session)
+            .map(|a| format!("{a}:{}", r.route.key()));
+        let entry = self.db.get(key.as_deref().unwrap_or(&r.key))?;
+        ensure!(self.db.generation() == r.epoch, "invalidated");
         let counter = if entry.is_some() {
             &self.diagnostics.hits
         } else {
@@ -211,6 +191,34 @@ impl Engine {
     }
     pub fn archive(&self, r: &Request, entry: &Entry) -> Result<bool> {
         self.db.put(r.epoch, &r.key, &r.route, entry)
+    }
+    // Called only with native HTTP bytes. Never trust an IPC-supplied user ID.
+    fn store_live(&self, r: &Request, entry: &Entry, cookies: &[String]) -> Result<u64> {
+        let owner = if r.route.tier == Tier::UiHtml {
+            crate::diff::account(&entry.body)
+        } else {
+            None
+        }
+        .or_else(|| self.db.account(&r.session));
+        if let Some(owner) = owner {
+            let refreshed = r.route.refreshed_scope(&r.cookie, cookies);
+            let epoch = self
+                .db
+                .bind(r.epoch, &owner, &r.session, refreshed.as_deref())?;
+            let key = format!("{owner}:{}", r.route.key());
+            self.db.put(epoch, &key, &r.route, entry)?;
+            Ok(epoch)
+        } else {
+            self.archive(r, entry)?;
+            Ok(r.epoch)
+        }
+    }
+    pub fn observe_response(&self, r: &Request, entry: &Entry, cookies: &[String]) -> Result<()> {
+        ensure!(
+            !cookies.iter().any(|c| deletes_session_line(c)),
+            "session ended"
+        );
+        self.store_live(r, entry, cookies).map(|_| ())
     }
     // Pass only a typed, allowlisted request. Credentials are never forwarded to asset CDNs.
     async fn send(&self, r: &Request) -> Result<reqwest::Response> {
@@ -251,41 +259,36 @@ impl Engine {
             self.diagnostics.rejected_response.fetch_add(1, Relaxed);
             anyhow::bail!("non-success or redirect");
         }
+        if r.route.local() && deletes_session(res.headers()) {
+            self.diagnostics.rejected_response.fetch_add(1, Relaxed);
+            anyhow::bail!("session ended")
+        }
         Ok(res)
     }
     async fn load(&self, r: &Request) -> Result<Entry> {
         self.decode(r, self.success(r).await?, MAX_BODY).await
     }
-    async fn load_miss(self: &Arc<Self>, r: &Request) -> Result<Entry> {
+    async fn load_miss(&self, r: &Request) -> Result<(Entry, Vec<String>)> {
         let res = self.success(r).await?;
-        // Android must let WebView process cookie-setting responses on the native path.
-        if res.headers().contains_key("set-cookie") {
+        let cookies = if r.route.local() {
+            res.headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![]
+        };
+        if !cookies.is_empty() {
             self.diagnostics.cookie_response.fetch_add(1, Relaxed);
-            if r.route.quick_navigation() {
+            if r.route.tier == Tier::UiHtml {
                 self.diagnostics.page_cookie.fetch_add(1, Relaxed);
-            } else if r.route.tier == Tier::ApiRest {
-                self.diagnostics.api_cookie.fetch_add(1, Relaxed);
-                if let Some(key) = r.calendar_fallback() {
-                    self.cold.lock().remember(key);
-                    // Preserve a usable Events response for the next visit.
-                    // This consumes bytes already requested, never sends a retry.
-                    if !deletes_session(res.headers()) {
-                        let engine = self.clone();
-                        let request = r.clone();
-                        tokio::spawn(async move {
-                            if let Ok(entry) = engine.decode(&request, res, MAX_BODY).await {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    engine.archive(&request, &entry)
-                                })
-                                .await;
-                            }
-                        });
-                    }
-                }
             }
-            anyhow::bail!("requires browser")
+            if r.route.tier == Tier::ApiRest {
+                self.diagnostics.api_cookie.fetch_add(1, Relaxed);
+            }
         }
-        self.decode(r, res, MAX_BODY).await
+        Ok((self.decode(r, res, MAX_BODY).await?, cookies))
     }
     async fn decode(&self, r: &Request, mut res: reqwest::Response, limit: usize) -> Result<Entry> {
         let mut headers = Headers::new();
@@ -312,72 +315,57 @@ impl Engine {
                 self.diagnostics.rejected_response.fetch_add(1, Relaxed);
             })
     }
-    // A foreground WebView navigation must never queue behind an HTML probe.
-    // WebView owns the live load, including any cookie changes or redirects.
-    #[cfg(any(test, target_os = "android"))]
-    pub(crate) async fn foreground_miss(self: &Arc<Self>, r: Request) -> Option<Entry> {
-        if r.route.quick_navigation() {
-            self.diagnostics.browser.fetch_add(1, Relaxed);
-            return None;
-        }
-        self.fetch_and_cache(r).await.ok()
-    }
-
-    pub async fn fetch_and_cache(self: &Arc<Self>, r: Request) -> Result<Entry> {
+    pub async fn fetch_and_cache(self: &Arc<Self>, r: Request) -> Result<Live> {
         ensure!(
             r.route.tier != Tier::ApiGraphql && r.epoch == self.db.generation(),
             "browser only"
         );
-        let key = (r.epoch, r.key.clone());
-        let shared = {
-            let mut cold = self.cold.lock();
-            ensure!(
-                cold.eligible(&key)
-                    && r.calendar_fallback()
-                        .as_ref()
-                        .is_none_or(|k| cold.eligible(k)),
-                "browser fallback"
-            );
-            cold.active.entry(key.clone()).or_default().clone()
-        };
+        let key = (r.epoch, r.session.clone(), r.key.clone());
+        let shared = self.cold.lock().entry(key.clone()).or_default().clone();
         let result = shared
             .get_or_init(|| async {
-                let entry = self.load_miss(&r).await.ok()?;
+                let (entry, cookies) = self.load_miss(&r).await.ok()?;
                 let this = self.clone();
                 let copy = entry.clone();
-                let permit = (r.route.tier == Tier::UiAsset)
+                let lines = cookies.clone();
+                let permit = (r.route.tier == Tier::UiAsset && cookies.is_empty())
                     .then(|| self.asset_writes.clone().try_acquire_owned().ok())
                     .flatten();
                 let wait = permit.is_none();
                 let write = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    this.archive(&r, &copy)
+                    let result = this.store_live(&r, &copy, &lines);
+                    if result.is_err() {
+                        this.diagnostics.archive_error.fetch_add(1, Relaxed);
+                    }
+                    result
                 });
-                // Hand validated scripts and styles to WebView without waiting
-                // on the writer. Keep tab data available before finishing warmup.
-                if wait {
-                    let _ = write.await;
-                }
-                Some(entry)
+                let epoch = if wait {
+                    write.await.ok()?.unwrap_or(key.0)
+                } else {
+                    key.0
+                };
+                Some(Live {
+                    entry,
+                    cookies: Arc::new(Mutex::new(cookies)),
+                    epoch,
+                })
             })
             .await
             .clone();
         let mut cold = self.cold.lock();
         if cold
-            .active
             .get(&key)
             .is_some_and(|cell| Arc::ptr_eq(cell, &shared))
         {
-            cold.active.remove(&key);
-            if result.is_none() {
-                cold.remember(key.clone());
-            }
+            cold.remove(&key);
         }
-        ensure!(key.0 == self.db.generation(), "invalidated");
-        result.ok_or_else(|| anyhow::anyhow!("use browser"))
+        let live = result.ok_or_else(|| anyhow::anyhow!("use browser"))?;
+        ensure!(live.epoch == self.db.generation(), "invalidated");
+        Ok(live)
     }
     pub async fn revalidate(self: &Arc<Self>, r: Request) {
-        if r.route.tier.ui() || r.epoch != self.db.generation() {
+        if r.route.tier == Tier::UiAsset || r.epoch != self.db.generation() {
             return;
         }
         if !self.running.lock().insert(r.key.clone()) {
@@ -388,6 +376,41 @@ impl Engine {
             Ok(entry) => {
                 let this = self.clone();
                 let req = r.clone();
+                if r.route.tier == Tier::UiHtml {
+                    // HTML can change on every visit due to nonces. Replace the
+                    // complete body + CSP for next time, without reload events.
+                    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                        if let Some(expected) = this.db.account(&req.session) {
+                            ensure!(
+                                crate::diff::account(&entry.body).as_ref() == Some(&expected),
+                                "identity changed"
+                            );
+                        }
+                        if let Some(next) = &entry.version {
+                            if this
+                                .db
+                                .get(&req.key)?
+                                .and_then(|e| e.version)
+                                .is_some_and(|old| old != *next)
+                            {
+                                this.db.pending(req.epoch, next)?;
+                                this.notify(&req, "ui-pending");
+                            }
+                        }
+                        this.store_live(&req, &entry, &[])?;
+                        Ok(())
+                    })
+                    .await;
+                    self.notify(
+                        &r,
+                        if matches!(result, Ok(Ok(()))) {
+                            "synced"
+                        } else {
+                            "session_stale"
+                        },
+                    );
+                    return;
+                }
                 let result = tokio::task::spawn_blocking(move || this.archive(&req, &entry)).await;
                 match result {
                     Ok(Ok(true)) => self.notify(&r, "data-updated"),

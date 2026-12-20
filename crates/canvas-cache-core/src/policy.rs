@@ -87,6 +87,15 @@ fn sensitive(s: &str) -> bool {
             | "impersonate"
             | "masquerade"
             | "files_upload"
+            | "feeds"
+            | "signed_url"
+            | "public_url"
+            | "access_token"
+            | "api_keys"
+            | "credentials"
+            | "authentication_providers"
+            | "password"
+            | "passwords"
     )
 }
 fn html(p: &[&str]) -> bool {
@@ -293,25 +302,53 @@ impl Route {
     pub fn calendar(&self) -> bool {
         self.tier == Tier::UiHtml && self.url.path().trim_end_matches('/') == "/calendar"
     }
-    pub fn quick_navigation(&self) -> bool {
-        self.tier == Tier::UiHtml
-            && self.url.query().is_none()
-            && matches!(self.url.path(), "/" | "/calendar" | "/calendar/")
-    }
-    // Only warm other primary destinations from an authenticated read page.
-    // Never follow an arbitrary link or speculate on a quiz or submission.
-    pub fn navigation_read(&self, target: &str) -> Option<Self> {
-        if self.tier != Tier::UiHtml
-            || self.url.query().is_some()
-            || !(self.quick_navigation()
-                || self.url.path() == "/courses"
-                || self.menu_read().is_some())
-            || !matches!(target, "/" | "/calendar")
-            || self.url.path().trim_end_matches('/') == target.trim_end_matches('/')
-        {
-            return None;
+    pub fn private_read(&self) -> bool {
+        match self.tier {
+            Tier::UiHtml | Tier::ApiGraphql => true,
+            Tier::ApiRest => {
+                matches!(
+                    self.url.path().split('/').nth(3),
+                    Some(
+                        "courses"
+                            | "calendar_events"
+                            | "planner"
+                            | "dashboard"
+                            | "groups"
+                            | "announcements"
+                            | "enrollments"
+                            | "todo"
+                            | "discussion_topics"
+                    )
+                ) || matches!(
+                    self.url.path(),
+                    "/api/v1/users/self/dashboard_cards" | "/api/v1/users/self/favorites/courses"
+                )
+            }
+            _ => false,
         }
-        Self::classify("GET", &format!("{ORIGIN}{target}"), None)
+    }
+    pub(crate) fn refreshed_scope(&self, cookie: &str, set: &[String]) -> Option<String> {
+        let mut pairs: Vec<&str> = cookie.split(';').map(str::trim).collect();
+        let mut changed = false;
+        for line in set {
+            let pair = line.split(';').next()?.trim();
+            let (k, v) = pair.split_once('=')?;
+            if !matches!(
+                k,
+                "canvas_session" | "_normandy_session" | "__Host-canvas_session"
+            ) || v.is_empty()
+            {
+                continue;
+            }
+            pairs.retain(|p| p.split_once('=').is_none_or(|(name, _)| name != k));
+            pairs.push(pair);
+            changed = true;
+        }
+        if changed {
+            self.scope(&pairs.join("; "))
+        } else {
+            None
+        }
     }
     pub fn accepts_frame(&self, h: &Headers) -> bool {
         let header = |name: &str| {

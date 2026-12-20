@@ -60,6 +60,48 @@ pub fn json_hash(body: &[u8], gql: bool) -> Result<String> {
     );
     Ok(hash(&canonical(&v)))
 }
+// The trusted Canvas bootstrap must be in the head. Never accept a
+// caller-supplied ID or parse arbitrary course content for identity.
+pub fn account(body: &[u8]) -> Option<String> {
+    let doc = Html::parse_document(std::str::from_utf8(body).ok()?);
+    let sel = Selector::parse("head script:not([src])").ok()?;
+    for script in doc.select(&sel) {
+        for part in script.text() {
+            for (at, _) in part.match_indices("ENV") {
+                let prefix = part[..at].trim_end();
+                if !(prefix.is_empty()
+                    || prefix.ends_with(';')
+                    || prefix.ends_with("window.")
+                    || matches!(prefix, "var" | "const" | "let"))
+                {
+                    continue;
+                }
+                let Some(raw) = part[at + 3..].trim_start().strip_prefix('=') else {
+                    continue;
+                };
+                let Some(Ok(v)) = serde_json::Deserializer::from_str(raw.trim_start())
+                    .into_iter::<Value>()
+                    .next()
+                else {
+                    continue;
+                };
+                let Some(user) = v.get("current_user_id") else {
+                    continue;
+                };
+                let id = match user {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return None,
+                };
+                if id.parse::<u64>().is_ok_and(|v| v > 0) && id.bytes().all(|v| v.is_ascii_digit())
+                {
+                    return Some(format!("user-{}", hash(id.as_bytes())));
+                }
+            }
+        }
+    }
+    None
+}
 pub fn fingerprint(html: &str) -> Option<String> {
     let doc = Html::parse_document(html);
     let sel = Selector::parse("script[src],link[rel~=stylesheet][href]").unwrap();
@@ -98,17 +140,19 @@ impl Entry {
             headers.values().all(|s| !s.contains(['\r', '\n', '\0'])),
             "unsafe header"
         );
-        for (name, deny) in [
-            ("content-disposition", "attachment"),
-            ("cache-control", "no-store"),
-            ("vary", "*"),
-        ] {
+        for (name, deny) in [("content-disposition", "attachment"), ("vary", "*")] {
             ensure!(
                 !headers
                     .get(name)
                     .is_some_and(|v| v.to_ascii_lowercase().contains(deny)),
                 "not archivable"
             );
+        }
+        if headers
+            .get("cache-control")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"))
+        {
+            ensure!(route.private_read(), "private archive not allowed");
         }
         let mime = headers
             .get("content-type")

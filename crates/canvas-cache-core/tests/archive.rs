@@ -366,7 +366,7 @@ fn menu_and_calendar_only_use_safe_gets() {
 }
 
 #[test]
-fn embedded_calendar_requires_same_origin_and_keeps_private_feed_out_of_sqlite() {
+fn embedded_calendar_requires_same_origin_and_persists_across_restarts() {
     let calendar = get("/calendar").unwrap();
     let h = Headers::from([
         ("Sec-Fetch-Site".into(), "same-origin".into()),
@@ -412,40 +412,17 @@ fn embedded_calendar_requires_same_origin_and_keeps_private_feed_out_of_sqlite()
     .unwrap();
     e.archive(&r, &entry).unwrap();
     assert_eq!(e.lookup(&r).unwrap().unwrap().body, entry.body);
-    assert_eq!(e.db.stats().unwrap().ui_bytes, 0);
+    assert_eq!(e.db.stats().unwrap().ui_bytes, entry.body.len() as u64);
     assert!(e.lookup(&req("two")).unwrap().is_none());
-    e.archive(&r, &entry).unwrap();
+    drop(e);
+    let e = Engine::new(Archive::open(&path, Limits::default()).unwrap()).unwrap();
+    let request = || {
+        e.prepare(calendar.clone(), "canvas_session=one".into(), h.clone())
+            .unwrap()
+    };
+    for _ in 0..3 {
+        assert_eq!(e.lookup(&request()).unwrap().unwrap().body, entry.body);
+    }
     e.db.clear_all().unwrap();
-    assert!(e.lookup(&req("one")).unwrap().is_none());
-}
-
-#[test]
-fn navigation_warmup_only_allows_the_other_plain_destinations() {
-    let home = get("/").unwrap();
-    for path in [
-        "/",
-        "/calendar?edit=1",
-        "/calendar/feeds/key",
-        "/login",
-        "/api/v1/courses/1",
-        "/courses/7/quizzes/2",
-        "https://example.org",
-    ] {
-        assert!(home.navigation_read(path).is_none());
-    }
-    for source in [
-        "/courses/4/assignments/123",
-        "/courses/4/grades",
-        "/courses/4?view=edit",
-        "/api/v1/users/self",
-    ] {
-        assert!(get(source).unwrap().navigation_read("/calendar").is_none());
-    }
-    for target in ["/", "/calendar"] {
-        assert!(get("/courses/4")
-            .unwrap()
-            .navigation_read(target)
-            .unwrap()
-            .quick_navigation());
-    }
+    assert!(e.lookup(&request()).unwrap().is_none());
 }

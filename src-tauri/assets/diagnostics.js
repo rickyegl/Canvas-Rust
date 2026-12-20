@@ -306,9 +306,9 @@ function attachDiagnostics({
     headers: "Request headers",
     noSession: "No eligible session",
     browser: "WebView handoffs",
-    cookieResponse: "Browser cookie required",
-    pageCookie: "Cookie required · main routes",
-    apiCookie: "Cookie required · API",
+    cookieResponse: "Live cookie responses",
+    pageCookie: "Cookie refresh · pages",
+    apiCookie: "Cookie refresh · API",
     rejectedResponse: "Rejected response",
     offline: "Sync offline",
     sessionStale: "Sync response rejected",
@@ -357,16 +357,8 @@ function attachDiagnostics({
       }
       const doc = report?.history?.find((r) => r.id === id)?.document;
       if (doc) {
-        row(
-          "Document",
-          doc.warm === "Served"
-            ? "Prepared in memory"
-            : doc.archive
-              ? "Archive"
-              : "WebView",
-        );
-        if (doc.warm) row("Rust preparation", doc.warm);
-        row("WebView prefetch", doc.prefetch);
+        row("Document", doc.source);
+        row("Archive scope", doc.scope);
       }
       if (s.prefetched) row("Browser delivery", "Prefetch");
       if (s.requestStart != null && s.firstByte >= s.requestStart)

@@ -118,7 +118,7 @@ async fn revalidation_is_single_flight_and_refuses_login_redirect() {
 }
 
 #[tokio::test]
-async fn course_menu_warmup_shares_one_get_and_remembers_browser_only_responses() {
+async fn course_menu_shares_one_get_and_consumes_live_cookies_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -161,137 +161,252 @@ async fn course_menu_warmup_shares_one_get_and_remembers_browser_only_responses(
             .unwrap()
     };
     let (a, b) = tokio::join!(e.fetch_and_cache(request()), e.fetch_and_cache(request()));
-    assert_eq!(a.unwrap().body, b.unwrap().body);
+    assert_eq!(a.unwrap().entry.body, b.unwrap().entry.body);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(e.lookup(&request()).unwrap().is_some());
     e.db.clear_api().unwrap();
-    for _ in 0..2 {
-        assert!(e.fetch_and_cache(request()).await.is_err());
-    }
+    let (a, b) = tokio::join!(e.fetch_and_cache(request()), e.fetch_and_cache(request()));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.take_cookies().len() + b.take_cookies().len(), 1);
+    assert!(a.take_cookies().is_empty());
+    assert!(e.lookup(&request()).unwrap().is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(e.lookup(&request()).unwrap().is_none());
-    assert_eq!(e.diagnostics.api_cookie.load(Ordering::Relaxed), 1);
-    assert_eq!(e.diagnostics.page_cookie.load(Ordering::Relaxed), 0);
-    e.db.clear_api().unwrap();
-    assert!(e.fetch_and_cache(request()).await.is_ok());
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
     task.abort();
 }
 
-#[tokio::test]
-async fn dashboard_and_calendar_never_wait_for_an_inflight_warmup() {
-    use tokio::sync::Notify;
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = Router::new().route(
-        "/",
-        get({
-            let started = started.clone();
-            let release = release.clone();
-            let calls = calls.clone();
-            move || {
-                let started = started.clone();
-                let release = release.clone();
-                calls.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    started.notify_one();
-                    release.notified().await;
-                    (
-                        [("content-type", "text/html")],
-                        "<main class='ic-app'>Page</main>",
-                    )
-                }
-            }
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let dir = tempfile::tempdir().unwrap();
-    let mut engine =
-        Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
-    engine.client = Client::builder()
-        .redirect(Policy::none())
-        .no_proxy()
-        .build()
-        .unwrap();
-    engine.mock = Some(format!("http://{addr}/").parse().unwrap());
-    let e = Arc::new(engine);
-    for (from, to) in [("/", "/calendar"), ("/calendar", "/")] {
-        let page = Route::classify("GET", &format!("{ORIGIN}{from}"), None).unwrap();
-        let route = page.navigation_read(to).unwrap();
-        let req = e
-            .prepare(route.clone(), "canvas_session=one".into(), Headers::new())
-            .unwrap();
-        let runner = e.clone();
-        let copy = req.clone();
-        let background = tokio::spawn(async move { runner.fetch_and_cache(copy).await });
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
-            .await
-            .unwrap();
-        assert!(e.lookup(&req).unwrap().is_none());
-        let result =
-            tokio::time::timeout(Duration::from_millis(100), e.foreground_miss(req.clone())).await;
-        assert!(result.expect("miss waited for the server").is_none());
-        release.notify_one();
-        let html = background.await.unwrap().unwrap();
-        assert_eq!(e.lookup(&req).unwrap().unwrap().body, html.body);
-        let other = e
-            .prepare(route, "canvas_session=two".into(), Headers::new())
-            .unwrap();
-        assert!(e.lookup(&other).unwrap().is_none());
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    server.abort();
+fn page(user: u64, text: &str) -> String {
+    format!(
+        r#"<html><head><script>window.ENV = {{"current_user_id":"{user}"}};</script></head><body class="ic-app">{text}</body></html>"#
+    )
 }
-
+fn request(e: &Engine, path: &str, session: &str) -> Request {
+    let route = Route::classify("GET", &format!("{ORIGIN}{path}"), None).unwrap();
+    e.prepare(route, format!("canvas_session={session}"), Headers::new())
+        .unwrap()
+}
+fn html(r: &Request, id: u64, content: &str) -> Entry {
+    Entry::validate(
+        &r.route,
+        200,
+        Headers::from([
+            ("content-type".into(), "text/html".into()),
+            ("cache-control".into(), "private, no-store".into()),
+        ]),
+        page(id, content).into_bytes(),
+    )
+    .unwrap()
+}
 #[tokio::test]
-async fn calendar_cookie_handoff_applies_only_to_misses_in_the_same_session_and_epoch() {
+async fn first_get_persists_once_and_html_swr_refreshes_without_cookie_or_reload_replay() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = Router::new().route(
+    let app = Router::new().route(
         "/",
         get(move || {
-            count.fetch_add(1, Ordering::SeqCst);
-            async { ([("set-cookie", "example=1; HttpOnly")], "[]") }
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut headers = HeaderMap::new();
+                for (key, value) in [
+                    ("content-type", "text/html"),
+                    ("content-security-policy", "script-src 'self'"),
+                    ("cache-control", "no-store, private"),
+                    (
+                        "set-cookie",
+                        "canvas_session=renewed; HttpOnly; Secure; Path=/",
+                    ),
+                    (
+                        "set-cookie",
+                        "custom=private; Expires=Wed, 09 Jun 2038 10:18:14 GMT",
+                    ),
+                ] {
+                    headers.append(key, value.parse().unwrap());
+                }
+                let mut status = StatusCode::OK;
+                let body = match n {
+                    0 => page(42, "first"),
+                    1 => page(42, "fresh"),
+                    2 => page(99, "other"),
+                    3 => {
+                        status = StatusCode::UNAUTHORIZED;
+                        page(42, "denied")
+                    }
+                    4 => {
+                        headers.append(
+                            "set-cookie",
+                            "canvas_session=gone; Max-Age=0".parse().unwrap(),
+                        );
+                        page(42, "expired")
+                    }
+                    _ => "<form id=\"login_form\"></form>".into(),
+                };
+                (status, headers, body)
+            }
         }),
     );
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
-    let mut e =
-        Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
-    e.client = Client::builder().no_proxy().build().unwrap();
-    e.mock = Some(format!("http://{addr}/").parse().unwrap());
-    let e = Arc::new(e);
-    let probe = |path: &str, session: &str| {
-        let route = Route::classify("GET", &format!("{ORIGIN}{path}"), None).unwrap();
-        let r = e
-            .prepare(route, format!("canvas_session={session}"), Headers::new())
+    let path = dir.path().join("archive");
+    let open = || {
+        let mut e = Engine::new(Archive::open(&path, Limits::default()).unwrap()).unwrap();
+        e.client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .build()
             .unwrap();
-        e.fetch_and_cache(r)
+        e.mock = Some(format!("http://{addr}/").parse().unwrap());
+        Arc::new(e)
     };
-    assert!(probe("/api/v1/calendar_events?page=1", "one")
-        .await
-        .is_err());
-    assert!(probe("/api/v1/calendar_events?page=2", "one")
-        .await
-        .is_err());
+    let e = open();
+    let r = request(&e, "/calendar", "initial");
+    let live = e.fetch_and_cache(r.clone()).await.unwrap();
+    let cookies = live.take_cookies();
+    assert_eq!(cookies.len(), 2);
+    assert!(cookies[1].contains("Wed, 09"));
+    assert!(live.take_cookies().is_empty());
+    assert_eq!(
+        live.entry.headers["content-security-policy"],
+        "script-src 'self'"
+    );
+    assert!(!live.entry.headers.contains_key("set-cookie"));
+    drop(e);
+    let e = open();
+    let r = request(&e, "/calendar", "renewed");
+    assert!(r.key.starts_with("user-"));
+    for _ in 0..10 {
+        assert_eq!(e.lookup(&r).unwrap().unwrap().body, page(42, "first"));
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(probe("/api/v1/calendar_events?page=2", "two")
-        .await
-        .is_err());
-    assert!(probe("/api/v1/courses", "one").await.is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    e.db.clear_api().unwrap();
-    assert!(probe("/api/v1/calendar_events?page=2", "one")
-        .await
-        .is_err());
-    assert!(probe("/calendar", "one").await.is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
-    assert_eq!(e.diagnostics.api_cookie.load(Ordering::Relaxed), 4);
-    assert_eq!(e.diagnostics.page_cookie.load(Ordering::Relaxed), 1);
+    assert!(e
+        .lookup(&request(&e, "/calendar", "unseen"))
+        .unwrap()
+        .is_none());
+    let mut rx = e.subscribe();
+    tokio::join!(e.revalidate(r.clone()), e.revalidate(r.clone()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(rx.try_recv().unwrap().status, "synced");
+    for _ in 0..4 {
+        e.revalidate(r.clone()).await;
+        assert_eq!(rx.try_recv().unwrap().status, "session_stale");
+        assert_eq!(e.lookup(&r).unwrap().unwrap().body, page(42, "fresh"));
+    }
+    assert!(e.fetch_and_cache(r).await.is_err());
     task.abort();
+}
+#[test]
+fn durable_archive_survives_120_views_cookie_rotation_and_tiny_asset_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    let open = || Engine::new(Archive::open(&path, Limits { ui: 8, api: 10000 }).unwrap()).unwrap();
+    let e = open();
+    for i in 1..=120 {
+        let r = request(&e, &format!("/courses/{i}/modules"), "old");
+        e.observe_response(&r, &html(&r, 42, "original"), &[])
+            .unwrap();
+    }
+    let rest = request(&e, "/api/v1/calendar_events", "old");
+    let data = Entry::validate(
+        &rest.route,
+        200,
+        Headers::from([
+            ("content-type".into(), "application/json".into()),
+            ("cache-control".into(), "no-store".into()),
+        ]),
+        b"while(1);[]".to_vec(),
+    )
+    .unwrap();
+    e.observe_response(
+        &rest,
+        &data,
+        &["canvas_session=new; Path=/; Secure; HttpOnly".to_string()],
+    )
+    .unwrap();
+    drop(e);
+    let e = open();
+    assert_eq!(request(&e, "/", "new").key, request(&e, "/", "old").key);
+    assert_eq!(
+        e.lookup(&request(&e, "/api/v1/calendar_events", "new"))
+            .unwrap()
+            .unwrap()
+            .body,
+        data.body
+    );
+    for i in 1..=120 {
+        let r = request(&e, &format!("/courses/{i}/modules"), "new");
+        assert_eq!(e.lookup(&r).unwrap().unwrap().body, page(42, "original"));
+    }
+    let r = request(&e, "/courses/3/modules", "new");
+    e.observe_response(&r, &html(&r, 42, "replaced"), &[])
+        .unwrap();
+    assert_eq!(e.lookup(&r).unwrap().unwrap().body, page(42, "replaced"));
+    e.db.clear_course("3").unwrap();
+    assert!(e
+        .lookup(&request(&e, "/courses/3/modules", "new"))
+        .unwrap()
+        .is_none());
+    assert!(e
+        .lookup(&request(&e, "/courses/2/modules", "new"))
+        .unwrap()
+        .is_some());
+}
+#[test]
+fn identity_requires_trusted_bootstrap_and_account_switch_invalidates_late_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
+    let a = request(&e, "/", "first");
+    e.observe_response(&a, &html(&a, 42, "user one"), &[])
+        .unwrap();
+    let pending = request(&e, "/calendar", "first");
+    assert!(e
+        .prepare(a.route.clone(), String::new(), Headers::new())
+        .is_none());
+    let b = request(&e, "/", "second");
+    assert!(e.lookup(&b).unwrap().is_none());
+    e.observe_response(&b, &html(&b, 84, "user two"), &[])
+        .unwrap();
+    assert!(e
+        .observe_response(&pending, &html(&pending, 42, "late"), &[])
+        .is_err());
+    assert!(e.lookup(&request(&e, "/", "first")).unwrap().is_none());
+    assert_eq!(
+        e.lookup(&request(&e, "/", "second")).unwrap().unwrap().body,
+        page(84, "user two")
+    );
+    assert!(
+        crate::diff::account(br#"<body><script>ENV={"current_user_id":84}</script></body>"#)
+            .is_none()
+    );
+    e.db.clear_all().unwrap();
+    assert!(!request(&e, "/", "second").key.starts_with("user-"));
+}
+#[test]
+fn session_rows_before_identity_are_promoted_only_for_the_verified_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
+    let r = request(&e, "/api/v1/calendar_events", "one");
+    let entry = Entry::validate(
+        &r.route,
+        200,
+        Headers::from([("content-type".into(), "application/json".into())]),
+        b"[]".to_vec(),
+    )
+    .unwrap();
+    e.archive(&r, &entry).unwrap();
+    let a = request(&e, "/", "one");
+    let live = html(&a, 42, "valid");
+    assert!(e
+        .observe_response(&a, &live, &["canvas_session=x; Max-Age=0".into()])
+        .is_err());
+    e.observe_response(&a, &live, &["canvas_session=new; HttpOnly; Path=/".into()])
+        .unwrap();
+    assert!(e
+        .lookup(&request(&e, "/api/v1/calendar_events", "new"))
+        .unwrap()
+        .is_some());
+    assert!(e
+        .lookup(&request(&e, "/api/v1/calendar_events", "other"))
+        .unwrap()
+        .is_none());
+    assert_eq!(e.db.stats().unwrap().saved_pages, 1);
 }

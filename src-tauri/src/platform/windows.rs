@@ -1,6 +1,6 @@
 use canvas_cache_core::{
     diff::{Entry, MAX_BODY, RESPONSE_HEADERS},
-    Engine, Headers, Route,
+    Engine, Headers, Route, Tier,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, WebviewWindow};
@@ -82,7 +82,7 @@ unsafe fn serve(
     let response =
         env.CreateWebResourceResponse(&stream, 200, &HSTRING::from("OK"), &HSTRING::from(headers))?;
     args.SetResponse(&response)?;
-    if !r.route.tier().ui() {
+    if r.route.tier() != Tier::UiAsset {
         tauri::async_runtime::spawn(async move {
             engine.revalidate(r).await;
         });
@@ -95,7 +95,21 @@ unsafe fn request(
     manager: &ICoreWebView2CookieManager,
     args: ICoreWebView2WebResourceRequestedEventArgs,
 ) -> WinResult<()> {
-    let Some((route, headers, cookie)) = inspect(&args.Request()?) else {
+    let req = args.Request()?;
+    if string(|p| req.Uri(p))
+        .and_then(|raw| url::Url::parse(&raw).ok())
+        .is_some_and(|url| {
+            url.origin().ascii_serialization() == canvas_cache_core::ORIGIN
+                && url
+                    .path_segments()
+                    .is_some_and(|mut parts| parts.any(|s| s.eq_ignore_ascii_case("logout")))
+        })
+    {
+        let _ = engine.db.clear_all();
+        engine.diagnostics.reset();
+        return Ok(());
+    }
+    let Some((route, headers, cookie)) = inspect(&req) else {
         engine
             .diagnostics
             .policy
@@ -166,6 +180,24 @@ unsafe fn received(
     if !headers.contains_key("content-type") {
         return Ok(());
     }
+    // WebView2 applies live cookies. Observe separate lines to recognize
+    // session refreshes without persisting any cookie headers.
+    let mut cookies = Vec::new();
+    if r.route.local() {
+        if let Ok(iter) = h.GetHeaders(&HSTRING::from("Set-Cookie")) {
+            let mut more = windows::core::BOOL::default();
+            iter.HasCurrentHeader(&mut more)?;
+            while more.as_bool() {
+                let (mut name, mut value) = (PWSTR::null(), PWSTR::null());
+                iter.GetCurrentHeader(&mut name, &mut value)?;
+                let _name = CoTaskMemPWSTR::from(name);
+                if !value.is_null() {
+                    cookies.push(CoTaskMemPWSTR::from(value).to_string());
+                }
+                iter.MoveNext(&mut more)?;
+            }
+        }
+    }
     res.GetContent(&WebResourceResponseViewGetContentCompletedHandler::create(
         Box::new(move |status, stream| {
             if status.is_err() {
@@ -187,7 +219,7 @@ unsafe fn received(
             }
             tauri::async_runtime::spawn_blocking(move || {
                 if let Ok(entry) = Entry::validate(&r.route, 200, headers, bytes) {
-                    let _ = engine.archive(&r, &entry);
+                    let _ = engine.observe_response(&r, &entry, &cookies);
                 }
             });
             Ok(())

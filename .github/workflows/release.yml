@@ -1,0 +1,157 @@
+name: Canvas releases
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, tomllib
+          config = pathlib.Path("src-tauri")
+          v = json.loads((config / "tauri.conf.json").read_text())["version"]
+          assert re.fullmatch(r"\d+\.\d+\.\d+", v)
+          assert tomllib.loads((config / "Cargo.toml").read_text())["package"]["version"] == v
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+              print("version=" + v, file=outputs)
+          PY
+      - run: |
+          rustup toolchain install 1.94.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.94.0
+          cargo fmt --all --check
+          cargo test --workspace --locked
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: |
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          python3 tests/webview.py
+          python3 tests/diagnostics.py
+
+  windows:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build Windows x64 installer
+        shell: bash
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          rustup default 1.94.0
+          npm install -g @tauri-apps/cli@2.13.1
+          tauri build --bundles nsis
+          mkdir dist
+          cp target/release/bundle/nsis/*-setup.exe dist/Canvas-Windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Build Android ARM64
+        run: |
+          sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "ndk;$NDK_VERSION"
+          export NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          rustup toolchain install 1.94.0 --profile minimal --target aarch64-linux-android
+          rustup default 1.94.0
+          npm install -g @tauri-apps/cli@2.13.1
+          tauri android init --ci --skip-targets-install
+          node scripts/android.mjs
+          printf '{"bundle":{"android":{"versionCode":%s}}}' "$((10000 + GITHUB_RUN_NUMBER))" > "$RUNNER_TEMP/version.json"
+          tauri android build --ci --target aarch64 --split-per-abi --apk --config "$RUNNER_TEMP/version.json"
+          cp src-tauri/gen/android/app/build/outputs/apk/arm64/release/*unsigned.apk "$RUNNER_TEMP/unsigned.apk"
+      - name: Sign and check APK
+        env:
+          SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          key="$RUNNER_TEMP/signing.jks"
+          trap 'rm -f "$key"' EXIT
+          if [[ -z "$SIGNING_KEY" && -z "$SIGNING_PASSWORD" ]]; then
+            export SIGNING_PASSWORD="$(openssl rand -hex 24)"
+            keytool -genkeypair -keystore "$key" -alias canvas -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Canvas Test Build"
+            name=Canvas-Android-arm64-test-key
+            echo 'Temporary Android signing key. This test APK cannot update a build with another signature. Use a separate test device or profile.' > dist/Android-signing.txt
+          else
+            test -n "$SIGNING_KEY" && test -n "$SIGNING_PASSWORD"
+            printf '%s' "$SIGNING_KEY" | base64 --decode > "$key"
+            name=Canvas-Android-arm64
+            echo 'Android APK signed with the configured repository key.' > dist/Android-signing.txt
+          fi
+          bt="$ANDROID_HOME/build-tools/37.0.0"
+          "$bt/zipalign" -P 16 -f 4 "$RUNNER_TEMP/unsigned.apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" sign --ks "$key" --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out "dist/$name.apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" verify --print-certs "dist/$name.apk" >> dist/Android-signing.txt
+          "$bt/zipalign" -c -P 16 4 "dist/$name.apk"
+          python3 tests/standalone_apk.py "dist/$name.apk"
+          zip -j "dist/$name.zip" "dist/$name.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish versioned prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          cd dist
+          test -s Canvas-Windows-x64.exe
+          test -s Android-signing.txt
+          test -s Canvas-Android-*.apk
+          sha256sum *.exe *.apk *.zip > SHA256SUMS.txt
+          tag="v$VERSION-build.$GITHUB_RUN_NUMBER"
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "Canvas Instant $VERSION (build $GITHUB_RUN_NUMBER)" --notes-file Android-signing.txt ./*

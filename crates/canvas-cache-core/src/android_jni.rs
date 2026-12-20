@@ -27,7 +27,7 @@ fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8
         }
         e
     } else {
-        rt.block_on(engine.fetch_and_cache(request)).ok()?
+        rt.block_on(engine.foreground_miss(request))?
     };
     let headers = serde_json::to_vec(&entry.headers).ok()?;
     let mut reply = Vec::with_capacity(4 + headers.len() + entry.body.len());
@@ -59,7 +59,52 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeIntercept(
 }
 
 // Only the native client can start a warmup. Reconstruct the read in Rust, use
-// cookies scoped to the API path, and never share data across cache epochs.
+// cookies scoped to the destination, and never share data across cache epochs.
+fn warm(read: Route, cookie: String, headers: crate::Headers) -> Option<()> {
+    let (engine, rt) = BACKEND.get()?;
+    let request = engine.prepare(read, cookie, headers)?;
+    let engine = engine.clone();
+    rt.spawn(async move {
+        if matches!(engine.lookup(&request), Ok(None)) {
+            let _ = engine.fetch_and_cache(request).await;
+        }
+    });
+    Some(())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeWarmNavigation(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    page: JString<'_>,
+    target: JString<'_>,
+    cookie: JString<'_>,
+    user_agent: JString<'_>,
+    language: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<()> {
+        let page: String = env.get_string(&page).ok()?.into();
+        let target: String = env.get_string(&target).ok()?.into();
+        let read = Route::classify("GET", &page, None)?.navigation_read(&target)?;
+        let cookie: String = env.get_string(&cookie).ok()?.into();
+        warm(
+            read,
+            cookie,
+            crate::Headers::from([
+                ("accept".into(), "text/html,application/xhtml+xml".into()),
+                (
+                    "user-agent".into(),
+                    env.get_string(&user_agent).ok()?.into(),
+                ),
+                (
+                    "accept-language".into(),
+                    env.get_string(&language).ok()?.into(),
+                ),
+            ]),
+        )
+    }));
+}
+
 #[no_mangle]
 pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeWarmMenu(
     mut env: JNIEnv<'_>,
@@ -68,24 +113,16 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeWarmMenu(
     cookie: JString<'_>,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<()> {
-        let (engine, rt) = BACKEND.get()?;
         let page: String = env.get_string(&page).ok()?.into();
         let read = Route::classify("GET", &page, None)?.menu_read()?;
         let cookie: String = env.get_string(&cookie).ok()?.into();
-        let request = engine.prepare(
+        warm(
             read,
             cookie,
             crate::Headers::from([
                 ("accept".into(), "application/json".into()),
                 ("x-requested-with".into(), "XMLHttpRequest".into()),
             ]),
-        )?;
-        let engine = engine.clone();
-        rt.spawn(async move {
-            if matches!(engine.lookup(&request), Ok(None)) {
-                let _ = engine.fetch_and_cache(request).await;
-            }
-        });
-        Some(())
+        )
     }));
 }

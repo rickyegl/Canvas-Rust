@@ -164,6 +164,17 @@
     return n;
   };
   root.append(style);
+  style.textContent += `
+    #navProgress{position:fixed;inset:0 0 auto;height:4px;background:#1385d5;
+      pointer-events:none;overflow:hidden}
+    #navProgress::after{content:"";display:block;height:100%;width:44%;background:#63ffe1;
+      animation:slide 850ms ease-in-out infinite alternate}
+    @keyframes slide{from{transform:translateX(-15%)}to{transform:translateX(144%)}}
+    @media(prefers-reduced-motion:reduce){#navProgress::after{animation:none}}
+  `;
+  const progress = el("div", root, "", "navProgress");
+  progress.hidden = true;
+  progress.setAttribute("aria-hidden", "true");
   const panel = el("section", root, "");
   panel.hidden = true;
   const header = el("header", panel, "Canvas Instant");
@@ -258,6 +269,58 @@
   // A database hit describes a single resource, not the screen. Measure the
   // document and the two mobile UI milestones independently, without URLs.
   const timings = new Map();
+  // Observe links without intercepting navigation or replaying a click. Only
+  // keep the destination category and timestamp across the document boundary.
+  const navKey = "ci:nav-start";
+  function destination(url) {
+    if (url.origin !== location.origin || url.search || url.username || url.password) return;
+    if (url.pathname === "/") return "dashboard";
+    if (/^\/calendar\/?$/.test(url.pathname)) return "calendar";
+  }
+  let tapOffset, release, navTimer;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(navKey));
+    sessionStorage.removeItem(navKey);
+    const elapsed = performance.timeOrigin - saved?.time;
+    if (saved && saved.page === destination(location) && elapsed >= 0 && elapsed < 30000)
+      tapOffset = elapsed;
+  } catch { /* Storage may be disabled. */ }
+  function navLink(event) {
+    if (!event.isTrusted || event.button !== 0 || event.ctrlKey || event.shiftKey ||
+        event.altKey || event.metaKey || event.defaultPrevented) return;
+    const link = event.target?.closest?.("a[href]");
+    if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
+    if (!destination(link) || (link.hash && link.pathname === location.pathname)) return;
+    return link;
+  }
+  function resetProgress() {
+    clearTimeout(navTimer);
+    progress.hidden = true;
+    release = null;
+  }
+  window.addEventListener("pagehide", resetProgress);
+  window.addEventListener("pointercancel", resetProgress, true);
+  window.addEventListener("pointerup", (event) => {
+    const link = navLink(event);
+    if (!link || event.isPrimary === false) return;
+    release = { link, time: event.timeStamp };
+    progress.hidden = false;
+    clearTimeout(navTimer);
+    navTimer = setTimeout(resetProgress, 600);
+  }, true);
+  window.addEventListener("click", (event) => {
+    const link = navLink(event);
+    if (!link) return;
+    const time = release?.link === link ? release.time : event.timeStamp;
+    progress.hidden = false;
+    clearTimeout(navTimer);
+    navTimer = setTimeout(resetProgress, 12000);
+    try {
+      sessionStorage.setItem(navKey, JSON.stringify({
+        page: destination(link), time: performance.timeOrigin + time,
+      }));
+    } catch { /* Measurement must not block navigation. */ }
+  }, true);
   // Only observe direct child frames from their parent. Never inject into an
   // external tool or read its content. Load is separate from widget readiness.
   const frameLoads = new WeakMap();
@@ -309,6 +372,11 @@
   function pageTimes() {
     const paint = performance.getEntriesByName("first-contentful-paint")[0];
     const nav = performance.getEntriesByType("navigation")[0];
+    if (tapOffset !== undefined) {
+      timings.set("Tap → navigation", tapOffset);
+      if (nav?.responseStart) timings.set("Tap → first byte", tapOffset + nav.responseStart);
+      if (paint) timings.set("Tap → first content", tapOffset + paint.startTime);
+    }
     if (paint) timings.set("First content", paint.startTime);
     if (nav?.loadEventEnd) timings.set("Page load event", nav.loadEventEnd);
     return [...timings].map(([k, v]) => "\n" + k + "  ·  " + Math.round(v) + " ms").join("");

@@ -293,6 +293,26 @@ impl Route {
     pub fn calendar(&self) -> bool {
         self.tier == Tier::UiHtml && self.url.path().trim_end_matches('/') == "/calendar"
     }
+    pub fn quick_navigation(&self) -> bool {
+        self.tier == Tier::UiHtml
+            && self.url.query().is_none()
+            && matches!(self.url.path(), "/" | "/calendar" | "/calendar/")
+    }
+    // Only warm other primary destinations from an authenticated read page.
+    // Never follow an arbitrary link or speculate on a quiz or submission.
+    pub fn navigation_read(&self, target: &str) -> Option<Self> {
+        if self.tier != Tier::UiHtml
+            || self.url.query().is_some()
+            || !(self.quick_navigation()
+                || self.url.path() == "/courses"
+                || self.menu_read().is_some())
+            || !matches!(target, "/" | "/calendar")
+            || self.url.path().trim_end_matches('/') == target.trim_end_matches('/')
+        {
+            return None;
+        }
+        Self::classify("GET", &format!("{ORIGIN}{target}"), None)
+    }
     pub fn accepts_frame(&self, h: &Headers) -> bool {
         let header = |name: &str| {
             h.iter()

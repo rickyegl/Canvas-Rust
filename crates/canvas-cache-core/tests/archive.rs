@@ -418,3 +418,34 @@ fn embedded_calendar_requires_same_origin_and_keeps_private_feed_out_of_sqlite()
     e.db.clear_all().unwrap();
     assert!(e.lookup(&req("one")).unwrap().is_none());
 }
+
+#[test]
+fn navigation_warmup_only_allows_the_other_plain_destinations() {
+    let home = get("/").unwrap();
+    for path in [
+        "/",
+        "/calendar?edit=1",
+        "/calendar/feeds/key",
+        "/login",
+        "/api/v1/courses/1",
+        "/courses/7/quizzes/2",
+        "https://example.org",
+    ] {
+        assert!(home.navigation_read(path).is_none());
+    }
+    for source in [
+        "/courses/4/assignments/123",
+        "/courses/4/grades",
+        "/courses/4?view=edit",
+        "/api/v1/users/self",
+    ] {
+        assert!(get(source).unwrap().navigation_read("/calendar").is_none());
+    }
+    for target in ["/", "/calendar"] {
+        assert!(get("/courses/4")
+            .unwrap()
+            .navigation_read(target)
+            .unwrap()
+            .quick_navigation());
+    }
+}

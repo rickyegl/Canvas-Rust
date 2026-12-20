@@ -179,6 +179,16 @@ impl Engine {
         let route = r.route.clone();
         tokio::task::spawn_blocking(move || Entry::validate(&route, 200, headers, bytes)).await?
     }
+    // A foreground WebView navigation must never queue behind an HTML probe.
+    // WebView owns the live load, including any cookie changes or redirects.
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) async fn foreground_miss(self: &Arc<Self>, r: Request) -> Option<Entry> {
+        if r.route.quick_navigation() {
+            return None;
+        }
+        self.fetch_and_cache(r).await.ok()
+    }
+
     pub async fn fetch_and_cache(self: &Arc<Self>, r: Request) -> Result<Entry> {
         ensure!(
             r.route.tier != Tier::ApiGraphql && r.epoch == self.db.generation(),

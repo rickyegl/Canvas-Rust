@@ -1,6 +1,7 @@
 """Offline Chromium exercise of the real document-start patch with mocked IPC and Canvas."""
 import json
 import os
+import time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -8,9 +9,11 @@ BASE = "https://experiencia21.tec.mx"
 ASSETS = Path(__file__).resolve().parents[1] / "src-tauri" / "assets"
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path=os.environ.get("CHROMIUM"), headless=True)
-    page = b.new_page(viewport={"width": 360, "height": 780})
+    page = b.new_page(viewport={"width": 360, "height": 780}, has_touch=True)
     errors = []
     uploads = []
+    slow_nav = []
+    delay = False
     page.on("pageerror", lambda err: errors.append(str(err)))
     def handle(route):
         url = route.request.url
@@ -28,7 +31,11 @@ with sync_playwright() as p:
             else:
                 route.fulfill(status=int(outcome), json={})
         else:
+            if delay and route.request.is_navigation_request():
+                slow_nav.append((route.request.method,url))
+                time.sleep(1)
             route.fulfill(content_type="text/html", body="""<html><body>
+              <a href="/calendar"><span>Calendario</span></a><a href="/">Tablero</a>
               <input id="answer"><input type="file" id="upload">
               <div id="calendar-list-holder"></div>
               <nav id="mobileContextNavContainer" aria-expanded="false"></nav>
@@ -65,6 +72,33 @@ with sync_playwright() as p:
     page.locator("form button").click()
     assert page.input_value("#token") == ""
     assert page.evaluate("calls.includes('add_account')")
+    page.goto(BASE+"/")
+    delay = True
+    for label,path in [("Calendario","/calendar"),("Tablero","/")]:
+        page.evaluate("""() => {
+          sessionStorage.removeItem("feedback");
+          window.addEventListener("pointerup", e => {
+            const start=e.timeStamp;
+            requestAnimationFrame(() => {
+              const bar=testShadow.getElementById("navProgress");
+              if(bar.getBoundingClientRect().width>0)
+                sessionStorage.setItem("feedback",String(performance.now()-start));
+            });
+          },{once:true});
+        }""")
+        with page.expect_navigation(timeout=6000):
+            page.get_by_text(label, exact=True).tap()
+        assert page.url == BASE+path
+        page.wait_for_function("performance.getEntriesByName('first-contentful-paint').length>0",timeout=3000)
+        page.evaluate("testShadow.getElementById('pill').click()")
+        text = page.evaluate("testShadow.querySelector('output').textContent")
+        assert "Tap → first byte" in text and "Tap → first content" in text, text
+        feedback = float(page.evaluate("sessionStorage.getItem('feedback')"))
+        assert 0 <= feedback < 500, feedback
+        assert page.evaluate("testShadow.getElementById('navProgress').hidden")
+        print(label, "feedback frame",round(feedback,1),"ms", [s for s in text.splitlines() if "Tap" in s])
+    delay = False
+    assert slow_nav == [("GET",BASE+"/calendar"), ("GET",BASE+"/")], slow_nav
     page.goto(BASE+"/calendar")
     page.evaluate("""document.getElementById("calendar-list-holder").innerHTML='<ul><li>Test</li></ul>'""")
     page.evaluate("testShadow.getElementById('pill').click()")

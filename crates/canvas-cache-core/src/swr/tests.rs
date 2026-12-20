@@ -175,3 +175,71 @@ async fn course_menu_warmup_shares_one_get_and_remembers_browser_only_responses(
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     task.abort();
 }
+
+#[tokio::test]
+async fn dashboard_and_calendar_never_wait_for_an_inflight_warmup() {
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/",
+        get({
+            let started = started.clone();
+            let release = release.clone();
+            let calls = calls.clone();
+            move || {
+                let started = started.clone();
+                let release = release.clone();
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    (
+                        [("content-type", "text/html")],
+                        "<main class='ic-app'>Page</main>",
+                    )
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine =
+        Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
+    engine.client = Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    engine.mock = Some(format!("http://{addr}/").parse().unwrap());
+    let e = Arc::new(engine);
+    for (from, to) in [("/", "/calendar"), ("/calendar", "/")] {
+        let page = Route::classify("GET", &format!("{ORIGIN}{from}"), None).unwrap();
+        let route = page.navigation_read(to).unwrap();
+        let req = e
+            .prepare(route.clone(), "canvas_session=one".into(), Headers::new())
+            .unwrap();
+        let runner = e.clone();
+        let copy = req.clone();
+        let background = tokio::spawn(async move { runner.fetch_and_cache(copy).await });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        assert!(e.lookup(&req).unwrap().is_none());
+        let result =
+            tokio::time::timeout(Duration::from_millis(100), e.foreground_miss(req.clone())).await;
+        assert!(result.expect("miss waited for the server").is_none());
+        release.notify_one();
+        let html = background.await.unwrap().unwrap();
+        assert_eq!(e.lookup(&req).unwrap().unwrap().body, html.body);
+        let other = e
+            .prepare(route, "canvas_session=two".into(), Headers::new())
+            .unwrap();
+        assert!(e.lookup(&other).unwrap().is_none());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+}

@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import java.util.concurrent.CompletableFuture
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -132,6 +133,8 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
 class CanvasClient(private val original: WebViewClient) : WebViewClient() {
     private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean): ByteArray?
     private external fun nativeWarmMenu(page: String, cookie: String)
+    private external fun nativeWarmNavigation(page: String, target: String, cookie: String, userAgent: String, language: String)
+    private val origin = "https://experiencia21.tec.mx"
     private val courseHome = Regex("^https://experiencia21\\.tec\\.mx/courses/([0-9]+)/?$")
     @Volatile private var canvasPage = false
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -174,7 +177,23 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
     override fun doUpdateVisitedHistory(v: WebView, url: String, reload: Boolean) = original.doUpdateVisitedHistory(v, url, reload)
     override fun onPageFinished(v: WebView, url: String) = original.onPageFinished(v, url)
     override fun onReceivedError(v: WebView, r: WebResourceRequest, e: WebResourceError) = original.onReceivedError(v, r, e)
-    override fun onPageCommitVisible(v: WebView, url: String) = original.onPageCommitVisible(v, url)
+    override fun onPageCommitVisible(v: WebView, url: String) {
+        original.onPageCommitVisible(v, url)
+        val page = url.substringBefore('#')
+        if (page != "$origin/" && page != "$origin/calendar" && page != "$origin/calendar/" &&
+            page != "$origin/courses" && !courseHome.matches(page)) return
+        val agent = v.settings.userAgentString
+        val language = v.resources.configuration.locales[0].toLanguageTag()
+        // Never block the UI thread on cookie storage or the network.
+        CompletableFuture.runAsync {
+            val cookies = CookieManager.getInstance()
+            for (target in listOf("/", "/calendar")) {
+                if (page.trimEnd('/') == (origin + target).trimEnd('/')) continue
+                val cookie = cookies.getCookie(origin + target)
+                if (!cookie.isNullOrEmpty()) nativeWarmNavigation(page, target, cookie, agent, language)
+            }
+        }
+    }
     override fun onLoadResource(v: WebView, url: String) = original.onLoadResource(v, url)
     override fun onReceivedHttpError(v: WebView, r: WebResourceRequest, e: WebResourceResponse) = original.onReceivedHttpError(v, r, e)
     override fun onReceivedSslError(v: WebView, h: SslErrorHandler, e: android.net.http.SslError) = original.onReceivedSslError(v, h, e)

@@ -5,15 +5,23 @@ const dir = "gen/android/app/",
   main = dir + "src/main/",
   dest = main + "java/mx/canvasinstant/app/";
 const file = main + "AndroidManifest.xml";
-const manifest = readFileSync(file, "utf8");
-if (!manifest.includes("android:allowBackup"))
-  writeFileSync(
-    file,
-    manifest.replace(
-      "<application",
-      '<application android:allowBackup="false"',
-    ),
-  );
+const manifest = readFileSync(file, "utf8")
+  .replace(
+    'android:icon="@mipmap/ic_launcher"',
+    'android:icon="@drawable/canvas_instant"',
+  )
+  .replace(/android:allowBackup="true"/g, 'android:allowBackup="false"');
+writeFileSync(
+  file,
+  manifest.includes("android:allowBackup")
+    ? manifest
+    : manifest.replace(
+        "<application",
+        '<application android:allowBackup="false"',
+      ),
+);
+mkdirSync(main + "res/drawable-nodpi", { recursive: true });
+copyFileSync("icons/icon.png", main + "res/drawable-nodpi/canvas_instant.png");
 mkdirSync(dest, { recursive: true });
 copyFileSync(
   "android-plugin/CanvasInterceptPlugin.kt",

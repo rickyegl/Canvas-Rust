@@ -9,3 +9,6 @@ so=$(find src-tauri/gen/android/app/src/main/jniLibs -path '*/arm64-v8a/libcanva
 test -n "$so"
 nm=$(find "$NDK_HOME/toolchains/llvm/prebuilt/" -name llvm-nm -print -quit)
 "$nm" -D "$so" | grep ' T Java_mx_canvasinstant_app_CanvasClient_nativeIntercept$'
+readelf=$(find "$NDK_HOME/toolchains/llvm/prebuilt/" -name llvm-readelf -print -quit)
+"$readelf" -l "$so" | awk '$1=="LOAD" {found++; if ($NF !~ /^(0x4000|0x8000|0x10000)$/) bad=1} END {exit (!found || bad)}'
+echo "JNI and 16 KiB segment alignment verified"

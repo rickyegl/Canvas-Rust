@@ -1,4 +1,14 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        // The desktop EXE links the rlib. Avoid MinGW auto-exporting Rust internals
+        // in the companion cdylib, which can exceed the PE export limit.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
+    }
     if matches!(
         std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
         Ok("windows" | "android")

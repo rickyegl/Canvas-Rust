@@ -91,7 +91,7 @@ fn sensitive(s: &str) -> bool {
 }
 fn html(p: &[&str]) -> bool {
     match p {
-        [""] | ["courses"] => true,
+        [""] | ["courses"] | ["calendar"] => true,
         ["courses", c]
         | ["courses", c, "modules" | "assignments" | "grades" | "syllabus" | "files"] => id(c),
         ["courses", c, "assignments", a] => id(c) && id(a),
@@ -223,7 +223,7 @@ impl Route {
                 return None;
             }
             Tier::ApiRest
-        } else if local && html(&parts) {
+        } else if local && html(&parts) && (parts != ["calendar"] || url.query().is_none()) {
             Tier::UiHtml
         } else if [".js", ".css", ".woff2", ".svg", ".png", ".webp"]
             .iter()
@@ -285,6 +285,22 @@ impl Route {
     }
     pub fn course(&self) -> Option<&str> {
         self.course.as_deref()
+    }
+    // The mobile course menu fetches tabs lazily after its JS chunk arrives.
+    // Limit speculative reads to a plain course landing page.
+    pub fn menu_read(&self) -> Option<Self> {
+        let course = self.course()?;
+        if self.tier != Tier::UiHtml
+            || self.url.query().is_some()
+            || self.url.path().trim_end_matches('/') != format!("/courses/{course}")
+        {
+            return None;
+        }
+        Self::classify(
+            "GET",
+            &format!("{ORIGIN}/api/v1/courses/{course}/tabs"),
+            None,
+        )
     }
     pub fn url(&self) -> &str {
         self.url.as_str()

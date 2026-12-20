@@ -1,4 +1,4 @@
-import { copyFileSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 process.chdir(fileURLToPath(new URL("../src-tauri/", import.meta.url)));
 const dir = "gen/android/app/",
@@ -31,3 +31,23 @@ writeFileSync(
   dir + "canvas.pro",
   "-keep class mx.canvasinstant.app.CanvasClient { *; }\n-keep class mx.canvasinstant.app.CanvasInterceptPlugin { *; }\n-keep class mx.canvasinstant.app.VaultArgs { *; }\n",
 );
+
+// Optional parallel install for debug builds signed with a different key.
+// Keep the namespace intact for JNI. Release builds retain their original ID.
+const buildFile = dir + "build.gradle.kts";
+const previewFile = dir + "src/debug/res/values/canvas_preview.xml";
+const debugBlock = 'getByName("debug") {';
+const suffix = '\n            applicationIdSuffix = ".preview"';
+const build = readFileSync(buildFile, "utf8").replace(debugBlock + suffix, debugBlock);
+if (process.argv.includes("--preview")) {
+  if (!build.includes(debugBlock)) throw new Error("Android debug build type missing");
+  mkdirSync(dir + "src/debug/res/values", { recursive: true });
+  writeFileSync(previewFile, `<resources>
+    <string name="app_name">Canvas Instant Preview</string>
+    <string name="main_activity_title">Canvas Instant Preview</string>
+</resources>\n`);
+  writeFileSync(buildFile, build.replace(debugBlock, debugBlock + suffix));
+} else {
+  rmSync(previewFile, { force: true });
+  writeFileSync(buildFile, build);
+}

@@ -40,6 +40,7 @@ fn policy() {
     for p in [
         "/",
         "/courses",
+        "/calendar",
         "/courses/3",
         "/courses/3/modules",
         "/courses/3/assignments",
@@ -338,4 +339,28 @@ fn privacy_and_response_fallbacks() {
         )
         .is_err());
     }
+}
+
+#[test]
+fn menu_and_calendar_only_use_safe_gets() {
+    for path in [
+        "/",
+        "/calendar",
+        "/courses/42?view=foo",
+        "/courses/42/assignments/3",
+        "/courses/42/pages/name",
+        "/api/v1/courses/42",
+    ] {
+        assert!(get(path).unwrap().menu_read().is_none());
+    }
+    for path in [
+        "/calendar?edit=1",
+        "/calendar/new",
+        "/calendar/feeds/secret",
+        "/courses/42/quizzes/1",
+        "/courses/42/files/1/upload",
+    ] {
+        assert!(get(path).is_none());
+    }
+    assert!(Route::classify("POST", &format!("{ORIGIN}/calendar"), None).is_none());
 }

@@ -2,6 +2,12 @@ package mx.canvasinstant.app
 
 import android.app.Activity
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.view.View
+import android.view.WindowManager
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import android.os.Message
 import android.webkit.*
 import android.security.keystore.KeyGenParameterSpec
@@ -34,8 +40,35 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
     private var view: WebView? = null
     override fun load(webView: WebView) {
         view = webView
+        fitSystemBars()
         val original = webView.webViewClient
         if (original !is CanvasClient) webView.webViewClient = CanvasClient(original)
+    }
+
+    // Wry installs the WebView as the activity's content before load(). Resize
+    // its parent so the entire browser viewport (including fixed headers and
+    // the status pill) stays clear of system UI on every origin.
+    private fun fitSystemBars() {
+        val window = owner.window
+        val content = owner.findViewById<View>(android.R.id.content)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        content.setBackgroundColor(Color.rgb(11, 32, 59))
+        WindowCompat.getInsetsController(window, content).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(content) { container, insets ->
+            // The union uses the largest inset per edge. Never add keyboard
+            // height to the navigation bar or accumulate padding on rotation.
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            container.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(content)
     }
 
     @Command
@@ -98,6 +131,8 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
 // Wry is final. Delegate first so it records page lifecycle and handles IPC and assets.
 class CanvasClient(private val original: WebViewClient) : WebViewClient() {
     private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean): ByteArray?
+    private external fun nativeWarmMenu(page: String, cookie: String)
+    private val courseHome = Regex("^https://experiencia21\\.tec\\.mx/courses/([0-9]+)/?$")
     @Volatile private var canvasPage = false
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         original.shouldInterceptRequest(view, request)?.let { return it }
@@ -109,6 +144,14 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
         return try {
             val url = request.url.toString()
             val cookie = if (local) CookieManager.getInstance().getCookie(url).orEmpty() else ""
+            if (local && request.isForMainFrame && cookie.isNotEmpty() &&
+                request.requestHeaders.keys.none { it.equals("Authorization", true) }) {
+                courseHome.matchEntire(url)?.let {
+                    val tabs = "https://experiencia21.tec.mx/api/v1/courses/${it.groupValues[1]}/tabs"
+                    val jar = CookieManager.getInstance().getCookie(tabs)
+                    if (!jar.isNullOrEmpty()) nativeWarmMenu(url, jar)
+                }
+            }
             val data = nativeIntercept(url, cookie, JSONObject(request.requestHeaders).toString(), request.isForMainFrame) ?: return null
             val n = ByteBuffer.wrap(data).int
             require(n in 1..(data.size - 4))

@@ -10,11 +10,26 @@
   const invoke = (name, args = {}) =>
     window.__TAURI_INTERNALS__.invoke(name, args);
   const original = window.fetch.bind(window);
+  let dirty = false;
+  // Latch until navigation. Canvas can remove the file picker or finish
+  // sending the bytes before its final submission request completes.
+  function protectUpload(body) {
+    if (body instanceof Blob || body instanceof FormData) dirty = true;
+  }
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (body) {
+    protectUpload(body);
+    return Reflect.apply(send, this, arguments);
+  };
   window.fetch = async function (input, init) {
     const live = () => original(input, init);
     let req, body, reply;
     try {
       const isReq = input instanceof Request;
+      protectUpload(init?.body);
+      if (isReq && input.body && /^(multipart\/form-data|application\/octet-stream)/i.test(
+        input.headers.get("content-type") || ""
+      )) dirty = true;
       const url = new URL(isReq ? input.url : input, location.href);
       if (
         url.origin !== location.origin ||
@@ -90,8 +105,7 @@
     return res;
   };
   const course = () => location.pathname.match(/\/courses\/(\d+)(?:\/|$)/)?.[1];
-  let dirty = false,
-    smart = false,
+  let smart = false,
     updated = false,
     pending = false,
     timer;
@@ -102,8 +116,17 @@
     },
     true,
   );
+  document.addEventListener("change", (e) => {
+    if (e.target?.files?.length) dirty = true;
+  }, true);
+  for (const type of ["drop", "paste"]) {
+    document.addEventListener(type, (e) => {
+      if ((e.dataTransfer || e.clipboardData)?.files?.length) dirty = true;
+    }, true);
+  }
   const unsafe = () =>
     dirty ||
+    Array.from(document.querySelectorAll('input[type="file"]')).some((el) => el.files?.length) ||
     document.hidden ||
     !navigator.onLine ||
     /\/(quizzes|submissions|edit|new|gradebook|conversations|external_tools)(\/|$)/i.test(
@@ -232,6 +255,40 @@
     n < 1048576
       ? Math.round(n / 1024) + " KB"
       : (n / 1048576).toFixed(1) + " MB";
+  // A database hit describes a single resource, not the screen. Measure the
+  // document and the two mobile UI milestones independently, without URLs.
+  const timings = new Map();
+  function watchContent(container, selector, name, start) {
+    if (!container) return;
+    const observer = new MutationObserver(check);
+    const timeout = setTimeout(() => observer.disconnect(), 30000);
+    function check() {
+      if (!container.querySelector(selector)) return;
+      timings.set(name, performance.now() - start);
+      clearTimeout(timeout);
+      observer.disconnect();
+    }
+    observer.observe(container, { childList: true, subtree: true });
+    check();
+  }
+  function monitorPage() {
+    if (location.pathname === "/calendar")
+      watchContent(document.getElementById("calendar-list-holder"), "li", "Calendar list", 0);
+    const menu = document.getElementById("mobileContextNavContainer");
+    if (!menu || !course()) return;
+    const changes = new MutationObserver(() => {
+      if (menu.getAttribute("aria-expanded") === "true")
+        watchContent(menu, "a[href]", "Course menu links", performance.now());
+    });
+    changes.observe(menu, { attributes: true, attributeFilter: ["aria-expanded"] });
+  }
+  function pageTimes() {
+    const paint = performance.getEntriesByName("first-contentful-paint")[0];
+    const nav = performance.getEntriesByType("navigation")[0];
+    if (paint) timings.set("First content", paint.startTime);
+    if (nav?.loadEventEnd) timings.set("Page load event", nav.loadEventEnd);
+    return [...timings].map(([k, v]) => "\n" + k + "  ·  " + Math.round(v) + " ms").join("");
+  }
   async function sync() {
     const s = await invoke("get_cache_stats");
     smart = s.smart;
@@ -250,18 +307,19 @@
       " misses" +
       (s.hits
         ? "\nLast SQLite hit  ·  " + (s.lastHitUs / 1000).toFixed(2) + " ms"
-        : "");
+        : "") + pageTimes();
     mode.textContent = smart ? "✓ Smart Auto-Reload" : "✓ Tap Banner";
     check.textContent = pending ? "Update UI version" : "Check UI version";
     clearCourse.hidden = !course();
     if (!navigator.onLine) status("Offline", true);
     else if (pending) status("UI update available", true);
     else if (s.hits)
-      status("Archive · " + (s.lastHitUs / 1000).toFixed(2) + " ms");
+      status("SQLite · " + (s.lastHitUs / 1000).toFixed(2) + " ms");
     else status("Live");
   }
   function mount() {
     document.body.append(host);
+    monitorPage();
     sync().catch(() => status("Live"));
     const listen = (event, fn) =>
       invoke("plugin:event|listen", {

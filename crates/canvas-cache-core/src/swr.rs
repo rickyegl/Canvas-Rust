@@ -6,8 +6,21 @@ use anyhow::{ensure, Result};
 use parking_lot::Mutex;
 use reqwest::{redirect::Policy, Client};
 use serde::Serialize;
-use std::{collections::HashSet, sync::Arc, time::Duration};
-use tokio::sync::broadcast;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{broadcast, OnceCell, Semaphore};
+
+type Miss = Arc<OnceCell<Option<Entry>>>;
+#[derive(Default)]
+struct ColdReads {
+    active: HashMap<(u64, String), Miss>,
+    // If a response needs the browser (e.g. Set-Cookie), avoid probing
+    // it with reqwest on every visit. Scope by session and cache epoch.
+    bypass: HashMap<(u64, String), Instant>,
+}
 
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +35,8 @@ pub struct Engine {
     pub db: Archive,
     pub(crate) client: Client,
     running: Mutex<HashSet<String>>,
+    cold: Mutex<ColdReads>,
+    asset_writes: Arc<Semaphore>,
     events: broadcast::Sender<Event>,
     #[cfg(test)]
     pub(crate) mock: Option<url::Url>,
@@ -57,6 +72,8 @@ impl Engine {
             db,
             client,
             running: Mutex::default(),
+            cold: Mutex::default(),
+            asset_writes: Arc::new(Semaphore::new(4)),
             events: broadcast::channel(128).0,
             #[cfg(test)]
             mock: None,
@@ -161,16 +178,58 @@ impl Engine {
     }
     pub async fn fetch_and_cache(self: &Arc<Self>, r: Request) -> Result<Entry> {
         ensure!(
-            r.route.tier != Tier::ApiGraphql,
-            "GraphQL misses use browser"
+            r.route.tier != Tier::ApiGraphql && r.epoch == self.db.generation(),
+            "browser only"
         );
-        let entry = self.load(&r, true).await?;
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            this.archive(&r, &entry)?;
-            Ok(entry)
-        })
-        .await?
+        let key = (r.epoch, r.key.clone());
+        let shared = {
+            let mut cold = self.cold.lock();
+            ensure!(
+                cold.bypass
+                    .get(&key)
+                    .is_none_or(|time| time.elapsed() >= Duration::from_secs(90)),
+                "browser fallback"
+            );
+            cold.active.entry(key.clone()).or_default().clone()
+        };
+        let result = shared
+            .get_or_init(|| async {
+                let entry = self.load(&r, true).await.ok()?;
+                let this = self.clone();
+                let copy = entry.clone();
+                let permit = (r.route.tier == Tier::UiAsset)
+                    .then(|| self.asset_writes.clone().try_acquire_owned().ok())
+                    .flatten();
+                let wait = permit.is_none();
+                let write = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    this.archive(&r, &copy)
+                });
+                // Hand validated scripts and styles to WebView without waiting
+                // on the writer. Keep tab data available before finishing warmup.
+                if wait {
+                    let _ = write.await;
+                }
+                Some(entry)
+            })
+            .await
+            .clone();
+        let mut cold = self.cold.lock();
+        if cold
+            .active
+            .get(&key)
+            .is_some_and(|cell| Arc::ptr_eq(cell, &shared))
+        {
+            cold.active.remove(&key);
+            if result.is_none() {
+                if cold.bypass.len() >= 256 {
+                    cold.bypass.clear();
+                }
+                cold.bypass.insert(key.clone(), Instant::now());
+            }
+        }
+        ensure!(key.0 == self.db.generation(), "invalidated");
+        result.ok_or_else(|| anyhow::anyhow!("use browser"))
     }
     pub async fn revalidate(self: &Arc<Self>, r: Request) {
         if r.route.tier.ui() || r.epoch != self.db.generation() {

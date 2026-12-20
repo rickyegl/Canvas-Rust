@@ -56,3 +56,35 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeIntercept(
     .flatten()
     .unwrap_or(std::ptr::null_mut())
 }
+
+// Only the native client can start a warmup. Reconstruct the read in Rust, use
+// cookies scoped to the API path, and never share data across cache epochs.
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeWarmMenu(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    page: JString<'_>,
+    cookie: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<()> {
+        let (engine, rt) = BACKEND.get()?;
+        let page: String = env.get_string(&page).ok()?.into();
+        let read = Route::classify("GET", &page, None)?.menu_read()?;
+        let cookie: String = env.get_string(&cookie).ok()?.into();
+        let request = engine.prepare(
+            read,
+            cookie,
+            crate::Headers::from([
+                ("accept".into(), "application/json".into()),
+                ("x-requested-with".into(), "XMLHttpRequest".into()),
+            ]),
+        )?;
+        let engine = engine.clone();
+        rt.spawn(async move {
+            if matches!(engine.lookup(&request), Ok(None)) {
+                let _ = engine.fetch_and_cache(request).await;
+            }
+        });
+        Some(())
+    }));
+}

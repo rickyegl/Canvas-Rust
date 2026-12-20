@@ -10,6 +10,7 @@ with sync_playwright() as p:
     b = p.chromium.launch(executable_path=os.environ.get("CHROMIUM"), headless=True)
     page = b.new_page(viewport={"width": 360, "height": 780})
     errors = []
+    uploads = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     def handle(route):
         url = route.request.url
@@ -19,8 +20,19 @@ with sync_playwright() as p:
             route.fulfill(path=ASSETS / file)
         elif url.endswith("/api/graphql"):
             route.fulfill(json={"data": {"from": "network"}})
+        elif url.startswith(BASE + "/api/v1/courses/4/files/99/upload?"):
+            outcome = url.split("?")[1]
+            uploads.append((route.request.method, outcome, route.request.headers["content-type"]))
+            if outcome == "drop":
+                route.abort("failed")
+            else:
+                route.fulfill(status=int(outcome), json={})
         else:
-            route.fulfill(content_type="text/html",body="<html><body><input id='answer'></body></html>")
+            route.fulfill(content_type="text/html", body="""<html><body>
+              <input id="answer"><input type="file" id="upload">
+              <div id="calendar-list-holder"></div>
+              <nav id="mobileContextNavContainer" aria-expanded="false"></nav>
+              </body></html>""")
     page.route("**/*",handle)
     page.add_init_script("""
     const attach=Element.prototype.attachShadow;
@@ -53,12 +65,51 @@ with sync_playwright() as p:
     page.locator("form button").click()
     assert page.input_value("#token") == ""
     assert page.evaluate("calls.includes('add_account')")
+    page.goto(BASE+"/calendar")
+    page.evaluate("""document.getElementById("calendar-list-holder").innerHTML='<ul><li>Test</li></ul>'""")
+    page.evaluate("testShadow.getElementById('pill').click()")
+    page.wait_for_function("testShadow.querySelector('output').textContent.includes('Calendar list')")
     page.goto(BASE+"/courses/4")
     page.wait_for_function("!!events['swr:data-updated']")
     assert page.evaluate("testShadow.getElementById('pill').textContent.includes('0.28')")
+    page.evaluate("document.querySelector('nav').setAttribute('aria-expanded','true')")
+    page.evaluate("""document.querySelector('nav').innerHTML='<a href="/courses/4">Home</a>'""")
     page.evaluate("testShadow.getElementById('pill').click()")
+    page.wait_for_function("testShadow.querySelector('output').textContent.includes('Course menu links')")
+    assert page.evaluate("testShadow.querySelector('output').textContent.includes('Page load event')")
     assert page.evaluate("testShadow.querySelector('section').getBoundingClientRect().left>=0")
     page.evaluate("testShadow.getElementById('close').click()")
+    before = page.evaluate("calls.slice()")
+    for outcome in ("201", "503", "drop"):
+        result = page.evaluate("""async outcome => {
+            const data = new FormData();
+            data.append("file", new File(["test"], "answer.txt"));
+            try {
+                return (await fetch("/api/v1/courses/4/files/99/upload?" + outcome,
+                                    {method:"POST", body:data})).status;
+            } catch (error) {
+                if (error instanceof TypeError) return "drop";
+                throw error;
+            }
+        }""", outcome)
+        assert str(result) == outcome
+    assert page.evaluate("calls.slice()") == before
+    assert all(mime.startswith("multipart/form-data;") for _, _, mime in uploads)
+    expected = [("POST", x) for x in ("201", "503", "drop")]
+    assert page.evaluate("""() => new Promise(resolve => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PUT", "/api/v1/courses/4/files/99/upload?201");
+        xhr.onloadend = () => resolve(xhr.status);
+        xhr.send(new Blob(["test"], {type:"application/octet-stream"}));
+    })""") == 201
+    expected.append(("PUT", "201"))
+    assert [(method, outcome) for method, outcome, _ in uploads] == expected
+    change="events['swr:data-updated']({payload:{courseId:'4'}})"
+    page.evaluate("window.flag=true;"+change)
+    page.wait_for_timeout(900)
+    assert page.evaluate("window.flag")
+    page.goto(BASE+"/courses/4")
+    page.wait_for_function("!!events['swr:data-updated']")
     def query(q):
         return page.evaluate("""async query=>(await (await fetch('/api/graphql',
          {method:'POST',body:JSON.stringify({query})})).json()).data.from""",q)
@@ -69,7 +120,6 @@ with sync_playwright() as p:
     page.evaluate("window.miss=true")
     assert query("{ me { id } }") == "network"
     page.wait_for_function("calls.includes('graphql_cache_store')")
-    change="events['swr:data-updated']({payload:{courseId:'4'}})"
     page.focus("#answer")
     page.evaluate(change)
     page.wait_for_timeout(900)
@@ -80,6 +130,12 @@ with sync_playwright() as p:
     page.evaluate("window.flag=true;"+change)
     page.wait_for_timeout(900)
     assert page.evaluate("window.flag")
+    # Use a fresh path so a previous cooldown cannot hide an accidental reload.
+    page.goto(BASE+"/courses/4/assignments/22")
+    page.set_input_files("#upload", {"name":"answer.txt","mimeType":"text/plain","buffer":b"test"})
+    page.evaluate("document.activeElement.blur();window.flag=true;"+change)
+    page.wait_for_timeout(900)
+    assert page.evaluate("window.flag && document.querySelector('#upload').files.length === 1")
     page.goto(BASE+"/courses/4/quizzes/2")
     page.evaluate("window.flag=true;"+change)
     page.wait_for_timeout(900)
@@ -92,6 +148,8 @@ with sync_playwright() as p:
     page.evaluate("testShadow.getElementById('pill').click()")
     assert dialogs and "Unsaved work" in dialogs[0]
     assert page.evaluate("window.flag")
+    # Background update events and the earlier smart reload must not replay any upload.
+    assert [(method, outcome) for method, outcome, _ in uploads] == expected
     assert not errors,errors
     b.close()
-    print("PASS accounts, origin isolation, GraphQL hit/miss/write bypass, typing, cooldown, quiz")
+    print("PASS accounts, origin isolation, upload passthrough, GraphQL hit/miss/write bypass, typing, cooldown, quiz")

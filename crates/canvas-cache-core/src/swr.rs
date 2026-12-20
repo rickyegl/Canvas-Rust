@@ -8,7 +8,7 @@ use reqwest::{redirect::Policy, Client};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{atomic::Ordering::Relaxed, Arc},
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, OnceCell, Semaphore};
@@ -33,6 +33,7 @@ pub struct Event {
 }
 pub struct Engine {
     pub db: Archive,
+    pub diagnostics: crate::diagnostics::Diagnostics,
     pub(crate) client: Client,
     running: Mutex<HashSet<String>>,
     cold: Mutex<ColdReads>,
@@ -70,6 +71,7 @@ impl Engine {
             .build()?;
         Ok(Self {
             db,
+            diagnostics: Default::default(),
             client,
             running: Mutex::default(),
             cold: Mutex::default(),
@@ -81,12 +83,16 @@ impl Engine {
     }
     pub fn prepare(&self, route: Route, mut cookie: String, headers: Headers) -> Option<Request> {
         if !route.accepts(&headers) {
+            self.diagnostics.headers.fetch_add(1, Relaxed);
             return None;
         }
         if !route.local() {
             cookie.clear()
         }
-        let scope = route.scope(&cookie)?;
+        let Some(scope) = route.scope(&cookie) else {
+            self.diagnostics.no_session.fetch_add(1, Relaxed);
+            return None;
+        };
         let key = format!("{}:{}", scope, route.key());
         Some(Request {
             route,
@@ -103,6 +109,19 @@ impl Engine {
         if r.epoch != self.db.generation() {
             return;
         }
+        let d = &self.diagnostics;
+        match status {
+            "offline" => {
+                d.offline.fetch_add(1, Relaxed);
+            }
+            "session_stale" => {
+                d.session_stale.fetch_add(1, Relaxed);
+            }
+            "archive-error" => {
+                d.archive_error.fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
         let _ = self.events.send(Event {
             key: r.route.key.clone(),
             url: r.route.url().to_owned(),
@@ -113,10 +132,18 @@ impl Engine {
     }
     pub fn lookup(&self, r: &Request) -> Result<Option<Entry>> {
         ensure!(self.db.generation() == r.epoch, "invalidated");
-        if r.route.calendar() {
-            return Ok(self.db.calendar(&r.key));
-        }
-        self.db.get(&r.key)
+        let entry = if r.route.calendar() {
+            self.db.calendar(&r.key)
+        } else {
+            self.db.get(&r.key)?
+        };
+        let counter = if entry.is_some() {
+            &self.diagnostics.hits
+        } else {
+            &self.diagnostics.misses
+        };
+        counter.fetch_add(1, Relaxed);
+        Ok(entry)
     }
     pub fn archive(&self, r: &Request, entry: &Entry) -> Result<bool> {
         self.db.put(r.epoch, &r.key, &r.route, entry)
@@ -153,12 +180,15 @@ impl Engine {
             request = request.header("origin", ORIGIN);
         }
         let mut res = request.send().await?;
-        ensure!(res.status() == 200, "non-success or redirect");
+        if res.status() != 200 {
+            self.diagnostics.rejected_response.fetch_add(1, Relaxed);
+            anyhow::bail!("non-success or redirect");
+        }
         // Android must let WebView process cookie-setting responses on the native path.
-        ensure!(
-            !miss || !res.headers().contains_key("set-cookie"),
-            "requires browser"
-        );
+        if miss && res.headers().contains_key("set-cookie") {
+            self.diagnostics.cookie_response.fetch_add(1, Relaxed);
+            anyhow::bail!("requires browser")
+        }
         let mut headers = Headers::new();
         for &h in RESPONSE_HEADERS {
             let vals = res
@@ -177,13 +207,18 @@ impl Engine {
             bytes.extend_from_slice(&chunk);
         }
         let route = r.route.clone();
-        tokio::task::spawn_blocking(move || Entry::validate(&route, 200, headers, bytes)).await?
+        tokio::task::spawn_blocking(move || Entry::validate(&route, 200, headers, bytes))
+            .await?
+            .inspect_err(|_| {
+                self.diagnostics.rejected_response.fetch_add(1, Relaxed);
+            })
     }
     // A foreground WebView navigation must never queue behind an HTML probe.
     // WebView owns the live load, including any cookie changes or redirects.
     #[cfg(any(test, target_os = "android"))]
     pub(crate) async fn foreground_miss(self: &Arc<Self>, r: Request) -> Option<Entry> {
         if r.route.quick_navigation() {
+            self.diagnostics.browser.fetch_add(1, Relaxed);
             return None;
         }
         self.fetch_and_cache(r).await.ok()

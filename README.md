@@ -52,6 +52,17 @@ For a separate debug install, use `node scripts/android.mjs --preview` instead o
 - Tapping a plain **Tablero** or **Calendario** link shows a thin progress bar on release. On the destination, open the pill after content appears. **Tap → navigation**, **Tap → first byte** and **Tap → first content** are cumulative times from release. A large first-byte time suggests a wait for the document. A large gap between first byte and first content points to rendering or resource loading. The readings require browser timing support and session storage.
 - The pill displays the most recent SQLite hit across the session. Open it after loading Calendar or expanding a mobile course menu to see separate timing measurements. **Calendar list** measures from navigation start until the first list entry is observed. **Course menu links** measures from menu expansion until a link appears. These use Canvas DOM markers and are omitted when unavailable. First content and the page load event can precede later asynchronous work. **Frame loads** counts load events observed for direct child frames with a URL and dimensions of at least 50 × 50 CSS pixels. **Last frame at** measures time since the parent navigation, including delays before a frame starts. A load event alone cannot establish success, interactivity or the cause of a delay. An accessible same-origin Calendar frame can additionally report **Embedded calendar list**. External frame content is never read.
 
+## Diagnose a slow navigation
+
+Open the floating pill, tap **Record Next Navigation**, then open **Calendario** or **Tablero**. Wait for the content to fill in. Open the pill again and choose **DevTools → Copy Recording** to copy just that navigation. The next eligible top-level Canvas document is selected. A same-document menu toggle or an iframe load does not start a new recording. Smart reload is paused while armed, on the recorded document and while DevTools is open.
+
+- **Network** lists the last 100 observed resources on the current page by category, status and duration. A dash means the WebView withheld the status. Resource Timing can include cache hits and may omit requests.
+- **Console** shows warning, error and rejection categories with elapsed times. Message text, arguments and stack traces are excluded.
+- **Cache** shows native lookups, bypass reasons and sync failures. Counts include background reads and can differ from the pill's SQLite counters.
+- **Performance** shows navigation, paint, frame and menu milestones, the five slowest resources and recent page summaries. Tap timings require a supported same-origin link and browser session storage.
+
+**Copy Diagnostics** copies a JSON report containing up to 100 navigation summaries in app memory plus current-page network and error categories. Review before sharing. Reports contain no raw URLs, IDs from Canvas, cookie values, credentials, form data or request bodies. Collection of page summaries pauses on quiz, submission, external tool and sign-in routes. **Clear Diagnostics** clears the app's diagnostic history separately from the archive. Resetting the account session also resets history. The system clipboard is independent. If clipboard access fails, select the fallback report manually.
+
 ## Archive behavior
 
 - Tier 1 covers selected HTML pages and typed assets (250 MiB). Tier 2 covers allowed REST reads and parsed GraphQL queries (100 MiB). The limits are configurable through `Limits`. SQLite WAL separates readers from the writer. Access times are batched. Large immutable assets reuse up to 16 MiB of buffers after checking the SQLite hash.
@@ -59,7 +70,7 @@ For a separate debug install, use `node scripts/android.mjs --preview` instead o
 - Quizzes, submissions, SSO routes, writes, ranges, authenticated bearer requests, signed URLs and no-store responses bypass archival. Revalidation does not follow redirects. Invalid JSON, API errors, login responses and HTTP errors leave the last good entry intact. The display may be stale. Use live Canvas to verify deadlines and grades. Offline access is limited to eligible previously archived content with a usable session.
 - On Android, once Dashboard, Calendar, the courses index or a course home becomes visible, the app can prepare the other primary destinations with session-scoped GETs. A foreground Dashboard or Calendar miss goes straight to WebView even if a background read is in progress. This can result in overlapping read-only GETs. The app never repeats the tap or schedules a write.
 - The plain Calendar shell can include a private feed URL. It is reused only from a session-scoped memory slot for five minutes. Selections can be stale within that interval. Android only accepts embedded Calendar HTML when WebView supplies same-origin fetch metadata and a Canvas referrer. Missing metadata falls back to WebView. Calendar feeds and edit routes stay live. On Android a plain course home GET can warm the read-only tabs endpoint using its own scoped cookies. Concurrent misses share one in-flight request per session and key. After a failed or browser-only GET the same key goes directly to WebView for 90 seconds. Up to four validated asset writes may commit in the background.
-- The Canvas capability grants only archive operations, event subscription and opening the local account screen. The local capability holds the account commands. No shell or filesystem permissions are granted.
+- The Canvas capability grants only archive operations, typed in-memory diagnostics, event subscription and opening the local account screen. The local capability holds the account commands. No shell or filesystem permissions are granted.
 
 ## Verify
 
@@ -70,6 +81,7 @@ cargo run --release -p canvas-cache-core --example latency
 python -m pip install playwright
 python -m playwright install chromium
 python tests/webview.py
+python tests/diagnostics.py
 ```
 
 For a standalone APK, keep the default Cargo feature `custom-protocol` enabled. This serves the sign-in page from the app even in a debug build. The mobile development proxy needs a running dev server. Before sharing an ARM64 APK, run `python tests/standalone_apk.py path/to/app.apk` to check for the accidental inclusion of that proxy.

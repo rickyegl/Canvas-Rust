@@ -140,7 +140,7 @@
       'dialog[open],[role="dialog"]:not([aria-hidden="true"]),[aria-modal="true"],iframe.tox-edit-area__iframe,iframe[id$="_ifr"]',
     );
   function autoRefresh() {
-    if (!smart || unsafe()) return;
+    if (!smart || unsafe() || diagnostics.protected()) return;
     try {
       const key = "ci:refresh:" + location.pathname;
       const now = Date.now();
@@ -155,7 +155,7 @@
   const root = host.attachShadow({ mode: "closed" });
   const style = document.createElement("style");
   style.textContent =
-    ':host{all:initial!important;position:fixed!important;inset:auto max(12px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) auto!important;z-index:2147483646!important;display:grid!important;justify-items:end;gap:10px;pointer-events:none!important;font:14px/1.45 system-ui,sans-serif!important;color:#eef8ff!important}*{box-sizing:border-box}button,section{pointer-events:auto;font:inherit;color:inherit;border:0}button{cursor:pointer;border-radius:10px;min-height:44px;background:#1f405d;padding:9px 13px;font-weight:560}button:hover{background:#325571}button:focus-visible{outline:3px solid #69ebcc}section{border-radius:19px;background:#10283f;box-shadow:0 12px 50px #0012294a;padding:16px;display:grid;gap:6px;width:min(320px,calc(100vw - 30px));max-height:calc(100dvh - 110px);overflow:auto}header{display:flex;align-items:center;justify-content:space-between;font-size:16px;font-weight:bold}header button{background:none;font-size:20px}output{white-space:pre-line;font-size:13px;color:#c5d8ea;font-variant-numeric:tabular-nums;padding:0 3px 7px}#pill{border-radius:30px;box-shadow:0 4px 20px #081d3540;padding:10px 16px;background:#10283f;font-size:13px}#pill:before{content:"";background:#58e4b5;display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:9px}#pill[data-alert]:before{background:#ffb967}#refresh{background:#61e4be;color:#09263e}#clear{color:#ffc6bf;background:transparent}[hidden]{display:none!important}';
+    ':host{all:initial!important;position:fixed!important;inset:auto max(12px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) auto!important;z-index:2147483646!important;display:grid!important;justify-items:end;gap:10px!important;pointer-events:none!important;font:14px/1.45 system-ui,sans-serif!important;color:#eef8ff!important}*{box-sizing:border-box}button,section{pointer-events:auto;font:inherit;color:inherit;border:0}button{cursor:pointer;border-radius:10px;min-height:44px;background:#1f405d;padding:9px 13px;font-weight:560}button:hover{background:#325571}button:focus-visible{outline:3px solid #69ebcc}section{border-radius:19px;background:#10283f;box-shadow:0 12px 50px #0012294a;padding:16px;display:grid;gap:6px;width:min(320px,calc(100vw - 30px));max-height:calc(100dvh - 110px);overflow:auto}header{display:flex;align-items:center;justify-content:space-between;font-size:16px;font-weight:bold}header button{background:none;font-size:20px}output{white-space:pre-line;font-size:13px;color:#c5d8ea;font-variant-numeric:tabular-nums;padding:0 3px 7px}#pill{border-radius:30px;box-shadow:0 4px 20px #081d3540;padding:10px 16px;background:#10283f;font-size:13px}#pill:before{content:"";background:#58e4b5;display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:9px}#pill[data-alert]:before{background:#ffb967}#refresh{background:#61e4be;color:#09263e}#clear{color:#ffc6bf;background:transparent}[hidden]{display:none!important}';
   const el = (tag, parent, text, id) => {
     const n = document.createElement(tag);
     if (id) n.id = id;
@@ -237,16 +237,18 @@
     }
   });
   const pill = button(root, "Canvas Instant", "pill", async () => {
-    if (updated && panel.hidden) {
+    if (diagnostics.isOpen()) { close(); return; }
+    if (updated && panel.hidden && !diagnostics.protected()) {
       reload();
       return;
     }
     panel.hidden = !panel.hidden;
     pill.setAttribute("aria-expanded", String(!panel.hidden));
-    if (!panel.hidden) await sync();
+    if (!panel.hidden) { await sync(); await diagnostics.refresh(); }
   });
   pill.setAttribute("aria-live", "polite");
   const close = () => {
+    diagnostics.hide();
     panel.hidden = true;
     pill.setAttribute("aria-expanded", "false");
     pill.focus();
@@ -259,7 +261,7 @@
     if (e.key === "Escape") close();
   });
   const status = (text, alert = false) => {
-    pill.textContent = updated ? "Fresh API data · Tap to refresh" : text;
+    pill.textContent = diagnostics.status() || (updated ? "Fresh API data · Tap to refresh" : text);
     pill.toggleAttribute("data-alert", alert || updated);
   };
   const size = (n) =>
@@ -276,6 +278,7 @@
     if (url.origin !== location.origin || url.search || url.username || url.password) return;
     if (url.pathname === "/") return "dashboard";
     if (/^\/calendar\/?$/.test(url.pathname)) return "calendar";
+    if (/^\/courses(?:\/\d+(?:\/(?:modules|assignments|grades|pages|files|syllabus)(?:\/[^/]+)?)?)?\/?$/.test(url.pathname)) return "course";
   }
   let tapOffset, release, navTimer;
   try {
@@ -290,7 +293,9 @@
         event.altKey || event.metaKey || event.defaultPrevented) return;
     const link = event.target?.closest?.("a[href]");
     if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-    if (!destination(link) || (link.hash && link.pathname === location.pathname)) return;
+    const target = destination(link);
+    if (!target || (target === "course" && !diagnostics.armed()) ||
+        (link.hash && link.pathname === location.pathname)) return;
     return link;
   }
   function resetProgress() {
@@ -409,9 +414,14 @@
       status("SQLite · " + (s.lastHitUs / 1000).toFixed(2) + " ms");
     else status("Live");
   }
+  const diagnostics = attachDiagnostics({
+    root, panel, stats, pill, invoke, el, timings, pageTimes, frameLoads,
+    tap: () => tapOffset, close, sync,
+  });
   function mount() {
     document.body.append(host);
     monitorPage();
+    diagnostics.start();
     sync().catch(() => status("Live"));
     const listen = (event, fn) =>
       invoke("plugin:event|listen", {

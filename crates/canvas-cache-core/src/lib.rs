@@ -2,6 +2,7 @@
 pub mod android_jni;
 pub mod auth;
 pub mod db;
+pub mod diagnostics;
 pub mod diff;
 pub mod policy;
 pub mod swr;

@@ -14,9 +14,19 @@ pub fn install(engine: Arc<Engine>, handle: Handle) {
 }
 fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8>> {
     let (engine, rt) = BACKEND.get()?;
-    let route = Route::classify("GET", raw, None)?;
+    let Some(route) = Route::classify("GET", raw, None) else {
+        engine
+            .diagnostics
+            .policy
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
     let headers = serde_json::from_str(json).ok()?;
     if main != (route.tier() == Tier::UiHtml) && !route.accepts_frame(&headers) {
+        engine
+            .diagnostics
+            .policy
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     let request = engine.prepare(route, cookie, headers)?;

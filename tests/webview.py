@@ -56,7 +56,8 @@ with sync_playwright() as p:
       }
     };
     """)
-    page.add_init_script(path=ASSETS / "injected.js")
+    page.add_init_script(script="(()=>{\n" + (ASSETS / "diagnostics.js").read_text()
+                         + "\n" + (ASSETS / "injected.js").read_text() + "\n})();")
     page.goto("https://tauri.localhost/")
     page.locator("#continue").wait_for()
     page.wait_for_function("calls.includes('resume_session') && calls.includes('list_accounts')")

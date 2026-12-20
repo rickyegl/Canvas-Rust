@@ -96,6 +96,10 @@ unsafe fn request(
     args: ICoreWebView2WebResourceRequestedEventArgs,
 ) -> WinResult<()> {
     let Some((route, headers, cookie)) = inspect(&args.Request()?) else {
+        engine
+            .diagnostics
+            .policy
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(());
     };
     if !route.local() || !cookie.is_empty() {

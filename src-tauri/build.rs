@@ -17,6 +17,7 @@ fn main() {
             "graphql_swr_lookup",
             "graphql_cache_store",
             "get_cache_stats",
+            "diagnostics",
             "clear_cache",
             "update_settings",
             "trigger_ui_update",

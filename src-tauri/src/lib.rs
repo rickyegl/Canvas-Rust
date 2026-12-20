@@ -116,6 +116,15 @@ async fn inner_graphql_cache_store(
     .flatten()
 }
 #[tauri::command]
+fn diagnostics(s: State<'_, Shared>, action: canvas_cache_core::diagnostics::Action) -> Value {
+    let mut result = s.engine.diagnostics.run(action);
+    if result.get("history").is_some() {
+        result["version"] = json!(env!("CARGO_PKG_VERSION"));
+        result["platform"] = json!(std::env::consts::OS);
+    }
+    result
+}
+#[tauri::command]
 async fn get_cache_stats(s: State<'_, Shared>) -> Result<Stats, String> {
     s.engine
         .db
@@ -203,7 +212,13 @@ pub fn run() {
                 .inner_size(1260., 860.)
                 .use_https_scheme(true)
                 .on_navigation(|u| u.scheme() == "https" || u.as_str() == "about:blank")
-                .initialization_script(include_str!("../assets/injected.js"))
+                .initialization_script(concat!(
+                    "(()=>{\n",
+                    include_str!("../assets/diagnostics.js"),
+                    "\n",
+                    include_str!("../assets/injected.js"),
+                    "\n})();"
+                ))
                 .build()?;
             platform::attach(&w, engine.clone())?;
             let mut rx = engine.subscribe();
@@ -230,6 +245,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            diagnostics,
             graphql_swr_lookup,
             graphql_cache_store,
             get_cache_stats,

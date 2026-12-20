@@ -8,6 +8,7 @@
     "allow-graphql-swr-lookup",
     "allow-graphql-cache-store",
     "allow-get-cache-stats",
+    "allow-diagnostics",
     "allow-open-accounts",
     "allow-clear-cache",
     "allow-update-settings",

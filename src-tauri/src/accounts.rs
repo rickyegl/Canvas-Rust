@@ -83,6 +83,7 @@ async fn reset(window: &WebviewWindow, s: &Shared) -> Result<(), String> {
         .clear_all()
         .map_err(|_| "Could not clear previous session")?;
     s.tickets.lock().unwrap().clear();
+    s.engine.diagnostics.reset();
     Ok(())
 }
 #[tauri::command]

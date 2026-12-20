@@ -52,6 +52,11 @@ async fn revalidation_is_single_flight_and_refuses_login_redirect() {
                         [("content-type", "application/json")],
                         "{}",
                     ),
+                    6 => (
+                        StatusCode::FOUND,
+                        [("location", "/courses/45/pages/secret")],
+                        "",
+                    ),
                     _ => (
                         StatusCode::OK,
                         [("content-type", "application/json")],
@@ -104,9 +109,26 @@ async fn revalidation_is_single_flight_and_refuses_login_redirect() {
     let event = events.try_recv().unwrap();
     assert_eq!(event.status, "data-updated");
     assert_eq!(event.course_id.as_deref(), Some("45"));
-    for _ in 0..5 {
+    use crate::diagnostics::{Action, Page};
+    e.diagnostics.run(Action::Begin { page: Page::Course });
+    for (expected, reason, http) in [
+        ("session_stale", "login_redirect", 302),
+        ("refresh-failed", "unexpected_html", 200),
+        ("session_stale", "unauthorized", 401),
+        ("refresh-failed", "forbidden", 403),
+        ("refresh-failed", "server_error", 502),
+        ("refresh-failed", "redirect", 302),
+    ] {
         e.revalidate(r.clone()).await;
-        assert_eq!(events.try_recv().unwrap().status, "session_stale");
+        assert_eq!(events.try_recv().unwrap().status, expected);
+        let report = e.diagnostics.run(Action::Read);
+        assert_eq!(
+            report["history"][0]["lastRefreshIssue"],
+            serde_json::json!({
+                "tier":"api_rest","reason":reason,"http":http
+            })
+        );
+        assert!(!report.to_string().contains("secret"));
         assert_eq!(
             e.lookup(&r).unwrap().unwrap().body.as_ref(),
             br#"while(1);{"a":1}"#
@@ -286,9 +308,14 @@ async fn first_get_persists_once_and_html_swr_refreshes_without_cookie_or_reload
     tokio::join!(e.revalidate(r.clone()), e.revalidate(r.clone()));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(rx.try_recv().unwrap().status, "synced");
-    for _ in 0..4 {
+    for expected in [
+        "refresh-failed",
+        "session_stale",
+        "session_stale",
+        "refresh-failed",
+    ] {
         e.revalidate(r.clone()).await;
-        assert_eq!(rx.try_recv().unwrap().status, "session_stale");
+        assert_eq!(rx.try_recv().unwrap().status, expected);
         assert_eq!(e.lookup(&r).unwrap().unwrap().body, page(42, "fresh"));
     }
     assert!(e.fetch_and_cache(r).await.is_err());

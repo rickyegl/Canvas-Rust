@@ -172,6 +172,9 @@ function attachDiagnostics({
     return {
       ...counts,
       tap: tap() == null ? null : ms(tap()),
+      moduleItem: /^\/courses\/\d+\/modules\/items\/\d+\/?$/.test(route) ||
+        /^\/courses\/\d+\/pages\//.test(route) && new URLSearchParams(location.search).has("module_item_id"),
+      redirects: nav ? Math.min(65535, ms(nav.redirectCount)) : null,
       requestStart: nav?.requestStart ? ms(nav.requestStart) : null,
       responseEnd: nav?.responseEnd ? ms(nav.responseEnd) : null,
       transferBytes:
@@ -311,7 +314,8 @@ function attachDiagnostics({
     apiCookie: "Cookie refresh · API",
     rejectedResponse: "Rejected response",
     offline: "Sync offline",
-    sessionStale: "Sync response rejected",
+    sessionStale: "Sign-in warnings",
+    refreshFailed: "Other refresh failures",
     archiveError: "Archive errors",
   };
   function render() {
@@ -343,6 +347,10 @@ function attachDiagnostics({
       if (!issues.length) row("Warnings and errors", 0);
       for (const i of issues) row(i.label, fmt(i.at));
     } else if (active === "Cache") {
+      const issue = report?.history?.find((r) => r.id === id)?.lastRefreshIssue;
+      if (issue) {
+        row("Last refresh issue", issue.tier + " · " + issue.reason + (issue.http ? " · " + issue.http : ""));
+      }
       hint("Native activity since launch or reset");
       for (const [k, label] of Object.entries(countsLabels))
         row(label, report?.total?.[k] ?? 0);
@@ -360,6 +368,8 @@ function attachDiagnostics({
         row("Document", doc.source);
         row("Archive scope", doc.scope);
       }
+      if (s.moduleItem) row("Module item", doc ? "Yes" : "No archive decision");
+      if (s.redirects) row("Browser redirects", s.redirects);
       if (s.prefetched) row("Browser delivery", "Prefetch");
       if (s.requestStart != null && s.firstByte >= s.requestStart)
         row("Request → first byte", fmt(s.firstByte - s.requestStart));

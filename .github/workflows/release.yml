@@ -86,6 +86,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Build Android ARM64
+        env:
+          CANVAS_TEST_BUILD: ${{ secrets.ANDROID_KEYSTORE_BASE64 == '' && github.run_number || '' }}
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "ndk;$NDK_VERSION"
           export NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -111,7 +113,7 @@ jobs:
             export SIGNING_PASSWORD="$(openssl rand -hex 24)"
             keytool -genkeypair -keystore "$key" -alias canvas -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Canvas Test Build"
             name=Canvas-Android-arm64-test-key
-            echo 'Temporary Android signing key. This test APK cannot update a build with another signature. Use a separate test device or profile.' > dist/Android-signing.txt
+            echo 'Temporary Android signing key. Each test build installs separately and requires a fresh sign-in.' > dist/Android-signing.txt
           else
             test -n "$SIGNING_KEY" && test -n "$SIGNING_PASSWORD"
             printf '%s' "$SIGNING_KEY" | base64 --decode > "$key"
@@ -123,6 +125,12 @@ jobs:
           "$bt/apksigner" sign --ks "$key" --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out "dist/$name.apk" "$RUNNER_TEMP/aligned.apk"
           "$bt/apksigner" verify --print-certs "dist/$name.apk" >> dist/Android-signing.txt
           "$bt/zipalign" -c -P 16 4 "dist/$name.apk"
+          if [[ "$name" == *-test-key ]]; then
+            appid=$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "dist/$name.apk")
+            test "$appid" = "mx.canvasinstant.app.testbuild$GITHUB_RUN_NUMBER"
+          fi
+          unzip -p "dist/$name.apk" lib/arm64-v8a/libcanvas_instant_lib.so > "$RUNNER_TEMP/canvas.so"
+          "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D "$RUNNER_TEMP/canvas.so" | grep ' T Java_mx_canvasinstant_app_CanvasClient_nativeModulePage$'
           python3 tests/standalone_apk.py "dist/$name.apk"
           zip -j "dist/$name.zip" "dist/$name.apk"
       - uses: actions/upload-artifact@v4

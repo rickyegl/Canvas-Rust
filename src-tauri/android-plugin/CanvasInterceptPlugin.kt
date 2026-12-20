@@ -132,18 +132,37 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
 // Wry is final. Delegate first so it records page lifecycle and handles IPC and assets.
 class CanvasClient(private val original: WebViewClient) : WebViewClient() {
     private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean): ByteArray?
+    private external fun nativeModulePage(source: String, target: String): Boolean
     private external fun nativeLogout()
     private external fun nativeWarmMenu(page: String, cookie: String)
     private val origin = "https://experiencia21.tec.mx"
     private val courseHome = Regex("^https://experiencia21\\.tec\\.mx/courses/([0-9]+)/?$")
     private val sessionLock = Any()
     @Volatile private var epoch = 0L
-    fun invalidateSession() { synchronized(sessionLock) { epoch++ } }
+    // Only the next redirect of an observed top-level module GET is eligible.
+    // No cookie, learned destination or module response is stored here.
+    private data class Gate(val source: String, val generation: Long, val at: Long)
+    private val moduleGate = java.util.concurrent.atomic.AtomicReference<Gate?>()
+    private val moduleItem = Regex("/courses/[0-9]+/modules/items/[0-9]+/?")
+    private val navigation = java.util.concurrent.atomic.AtomicLong()
+    fun invalidateSession() {
+        synchronized(sessionLock) { epoch++; moduleGate.set(null); navigation.incrementAndGet() }
+    }
+    private fun ordinaryRead(request: WebResourceRequest) =
+        request.method == "GET" && request.requestHeaders.none { (key, value) ->
+            key.lowercase() in setOf("authorization", "range", "if-range", "x-canvas-user-id") ||
+                (key.equals("Sec-Fetch-Site", true) && value == "cross-site") ||
+                (key.equals("Origin", true) && value != origin)
+        }
     private fun session(cookie: String) = cookie.split(';').map { it.trim() }.filter {
         it.substringBefore('=') in setOf("_normandy_session", "canvas_session", "__Host-canvas_session")
     }.sorted()
     @Volatile private var canvasPage = false
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        if (request.isForMainFrame) {
+            moduleGate.set(null)
+            navigation.incrementAndGet()
+        }
         original.shouldInterceptRequest(view, request)?.let { return it }
         if (request.url.scheme != "https") return null
         if (request.url.toString().startsWith("$origin/") &&
@@ -161,6 +180,11 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
         return try {
             val url = request.url.toString()
             val cookie = if (local) CookieManager.getInstance().getCookie(url).orEmpty() else ""
+            if (canvasPage && local && request.isForMainFrame && !request.isRedirect &&
+                moduleItem.matches(request.url.encodedPath.orEmpty()) && ordinaryRead(request) &&
+                session(cookie).isNotEmpty() && started == epoch) {
+                moduleGate.set(Gate(url, started, android.os.SystemClock.elapsedRealtime()))
+            }
             if (local && request.isForMainFrame && cookie.isNotEmpty() &&
                 request.requestHeaders.keys.none { it.equals("Authorization", true) }) {
                 courseHome.matchEntire(url)?.let {
@@ -201,7 +225,23 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
         canvasPage = url.startsWith("https://experiencia21.tec.mx/")
         original.onPageStarted(view, url, favicon)
     }
-    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest) = original.shouldOverrideUrlLoading(v, r)
+    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+        if (!r.isForMainFrame) return original.shouldOverrideUrlLoading(v, r)
+        val ticket = navigation.incrementAndGet()
+        val gate = moduleGate.getAndSet(null)
+        if (original.shouldOverrideUrlLoading(v, r)) return true
+        if (gate == null || !r.isRedirect || !ordinaryRead(r) || gate.generation != epoch ||
+            android.os.SystemClock.elapsedRealtime() - gate.at > 30000L) return false
+        val target = r.url.toString()
+        if (!nativeModulePage(gate.source, target)) return false
+        // Android only intercepts the first URL of a redirect chain. Cancel
+        // before following this hop, then start the approved page GET as its
+        // own navigation. Never repeat the gate or forward its headers.
+        return v.post {
+            if (ticket == navigation.get() && gate.generation == epoch && v.isAttachedToWindow)
+                v.loadUrl(target)
+        }
+    }
     override fun doUpdateVisitedHistory(v: WebView, url: String, reload: Boolean) = original.doUpdateVisitedHistory(v, url, reload)
     override fun onPageFinished(v: WebView, url: String) = original.onPageFinished(v, url)
     override fun onReceivedError(v: WebView, r: WebResourceRequest, e: WebResourceError) = original.onReceivedError(v, r, e)

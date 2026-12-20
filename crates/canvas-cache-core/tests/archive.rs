@@ -426,3 +426,79 @@ fn embedded_calendar_requires_same_origin_and_persists_across_restarts() {
     e.db.clear_all().unwrap();
     assert!(e.lookup(&request()).unwrap().is_none());
 }
+
+#[test]
+fn only_reenter_a_matched_module_reading_page() {
+    use canvas_cache_core::policy::module_page_redirect;
+    let gate = format!("{ORIGIN}/courses/12/modules/items/47");
+    let page = format!("{ORIGIN}/courses/12/pages/lesson?module_item_id=47");
+    assert!(Route::classify("GET", &gate, None).is_none());
+    assert!(module_page_redirect(&gate, &page));
+    assert!(module_page_redirect(
+        &gate,
+        &page.replace("lesson", "lecci%C3%B3n")
+    ));
+    for invalid in [
+        gate.replace("courses/12", "courses/13"),
+        gate.replace("items/47", "items/48"),
+        gate.replace(ORIGIN, "https://example.org"),
+        format!("{gate}?token=secret"),
+        gate.replace("modules/items", "quizzes"),
+    ] {
+        assert!(!module_page_redirect(&invalid, &page));
+    }
+    for dest in [
+        "pages/lesson?module_item_id=48",
+        "pages/lesson?module_item_id=47&token=secret",
+        "pages/lesson?module_item_id=47#other",
+        "pages/lesson?module_item_id=47&module_item_id=47",
+        "pages/lesson",
+        "pages/%65dit?module_item_id=47",
+        "pages/lesson/edit?module_item_id=47",
+        "pages/lesson%2Fedit?module_item_id=47",
+        "quizzes/1?module_item_id=47",
+        "assignments/2?module_item_id=47",
+        "files/1?module_item_id=47",
+        "external_tools/retrieve?module_item_id=47",
+        "modules/items/47",
+    ] {
+        assert!(
+            !module_page_redirect(&gate, &format!("{ORIGIN}/courses/12/{dest}")),
+            "{dest}"
+        );
+    }
+    assert!(!module_page_redirect(
+        &gate,
+        &page.replace(ORIGIN, "https://other.instructure.com")
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let open = || Engine::new(Archive::open(&path, Limits::default()).unwrap()).unwrap();
+    let engine = open();
+    let route = Route::classify("GET", &page, None).unwrap();
+    let req = |e: &Engine, session: &str| {
+        e.prepare(
+            route.clone(),
+            format!("canvas_session={session}"),
+            Headers::new(),
+        )
+        .unwrap()
+    };
+    let entry = Entry::validate(
+        &route,
+        200,
+        Headers::from([("content-type".into(), "text/html".into())]),
+        br#"<html><body class="ic-app">Lesson</body></html>"#.to_vec(),
+    )
+    .unwrap();
+    engine.archive(&req(&engine, "a"), &entry).unwrap();
+    drop(engine);
+    let engine = open();
+    assert_eq!(
+        engine.lookup(&req(&engine, "a")).unwrap().unwrap().body,
+        entry.body
+    );
+    assert!(engine.lookup(&req(&engine, "b")).unwrap().is_none());
+    engine.db.clear_course("12").unwrap();
+    assert!(engine.lookup(&req(&engine, "a")).unwrap().is_none());
+}

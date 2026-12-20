@@ -52,3 +52,26 @@ if (archive || process.argv.includes("--preview")) {
   rmSync(previewFile, { force: true });
   writeFileSync(buildFile, build);
 }
+
+// A temporary signing key cannot update another build. Keep the package
+// namespace for JNI, but avoid collisions with existing installs and data.
+const testBuild = process.env.CANVAS_TEST_BUILD;
+const testStrings = dir + "src/release/res/values/canvas_test.xml";
+const releaseBlock = 'getByName("release") {';
+let release = readFileSync(buildFile, "utf8").replace(
+  /\n            applicationIdSuffix = "\.testbuild[0-9]+"/g, "",
+);
+if (testBuild) {
+  if (!/^\d{1,12}$/.test(testBuild) || !release.includes(releaseBlock))
+    throw new Error("Invalid test build or Android release configuration");
+  release = release.replace(releaseBlock, releaseBlock +
+    '\n            applicationIdSuffix = ".testbuild' + testBuild + '"');
+  mkdirSync(dir + "src/release/res/values", { recursive: true });
+  writeFileSync(testStrings, `<resources>
+    <string name="app_name">Canvas Instant Test ${testBuild}</string>
+    <string name="main_activity_title">Canvas Instant Test ${testBuild}</string>
+</resources>\n`);
+} else {
+  rmSync(testStrings, { force: true });
+}
+writeFileSync(buildFile, release);

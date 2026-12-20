@@ -100,6 +100,45 @@ with sync_playwright() as p:
         print(label, "feedback frame",round(feedback,1),"ms", [s for s in text.splitlines() if "Tap" in s])
     delay = False
     assert slow_nav == [("GET",BASE+"/calendar"), ("GET",BASE+"/")], slow_nav
+    # A module gate leads to a same-course page. Keep the real link,
+    # carry tap timing over the redirect and never store the item or URL.
+    module_requests=[]
+    # Route handlers only see the first URL of an HTTP redirect. Use
+    # Chromium interception here to mock both requests without a real LMS.
+    import base64
+    cdp=page.context.new_cdp_session(page)
+    gate=BASE+"/courses/4/modules/items/1892"
+    lesson=BASE+"/courses/4/pages/lesson?module_item_id=1892"
+    def module_redirect(event):
+        req=event["request"]
+        module_requests.append((req["method"], req["url"]))
+        if req["url"] == gate:
+            cdp.send("Fetch.fulfillRequest",dict(requestId=event["requestId"],responseCode=302,
+                responseHeaders=[dict(name="Location",value=lesson)]))
+        else:
+            cdp.send("Fetch.fulfillRequest",dict(requestId=event["requestId"],responseCode=200,
+                responseHeaders=[dict(name="content-type",value="text/html")],
+                body=base64.b64encode(b"<html><body>Reading</body></html>").decode()))
+    page.goto(BASE+"/courses/4/modules")
+    page.unroute("**/*", handle)
+    cdp.on("Fetch.requestPaused",module_redirect)
+    cdp.send("Fetch.enable",dict(patterns=[dict(urlPattern="*",resourceType="Document")]))
+    page.evaluate("""document.body.insertAdjacentHTML('afterbegin','<a href="/courses/4/modules/items/1892">Read lesson</a>')""")
+    with page.expect_navigation():
+        page.get_by_text("Read lesson").tap()
+    assert page.url.endswith("/pages/lesson?module_item_id=1892") and module_requests==[("GET",gate),("GET",lesson)],module_requests
+    cdp.detach()
+    page.route("**/*",handle)
+    page.wait_for_function("!!events['swr:status']")
+    page.evaluate("testShadow.getElementById('pill').click()")
+    page.wait_for_function("testShadow.querySelector('output').textContent.includes('Tap → navigation')")
+    for event, expected in [("refresh-failed","Saved copy"),("archive-error","save update"),
+                            ("session_stale","sign-in"),("synced","Synced")]:
+        label=page.evaluate("""status=>{
+            events['swr:status']({payload:{status}});
+            return testShadow.getElementById('pill').textContent
+        }""", event)
+        assert expected in label and ("sign-in" in label)==(event=="session_stale"),label
     page.goto(BASE+"/calendar")
     page.evaluate("""document.getElementById("calendar-list-holder").innerHTML='<ul><li>Test</li></ul>'""")
     page.evaluate("testShadow.getElementById('pill').click()")

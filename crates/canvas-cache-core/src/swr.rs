@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::RefreshIssue,
     diff::{Entry, MAX_BODY, RESPONSE_HEADERS},
     Archive, Headers, Route, Tier, ORIGIN,
 };
@@ -16,6 +17,48 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{broadcast, OnceCell, Semaphore};
+
+#[derive(Debug)]
+struct Rejected(&'static str, u16);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
+fn response_issue(res: &reqwest::Response) -> &'static str {
+    let code = res.status().as_u16();
+    if code == 401 {
+        return "unauthorized";
+    }
+    if code == 403 {
+        return "forbidden";
+    }
+    if res.status().is_redirection() {
+        let login = res
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| url::Url::parse(ORIGIN).ok()?.join(value).ok())
+            .is_some_and(|url| {
+                url.scheme() == "https"
+                    && (url.host_str() == Some("login.microsoftonline.com")
+                        || (url.origin().ascii_serialization() == ORIGIN
+                            && matches!(
+                                url.path().split('/').nth(1),
+                                Some("login" | "saml" | "logout")
+                            )))
+            });
+        return if login { "login_redirect" } else { "redirect" };
+    }
+    if res.status().is_server_error() {
+        "server_error"
+    } else {
+        "http"
+    }
+}
 
 fn deletes_session(h: &HeaderMap) -> bool {
     h.get_all(SET_COOKIE).iter().any(|header| {
@@ -160,6 +203,9 @@ impl Engine {
             "session_stale" => {
                 d.session_stale.fetch_add(1, Relaxed);
             }
+            "refresh-failed" => {
+                d.refresh_failed.fetch_add(1, Relaxed);
+            }
             "archive-error" => {
                 d.archive_error.fetch_add(1, Relaxed);
             }
@@ -172,6 +218,23 @@ impl Engine {
             course_id: r.route.course.clone(),
             status,
         });
+    }
+    fn refresh_issue(&self, r: &Request, reason: &'static str, http: Option<u16>) {
+        if r.epoch != self.db.generation() {
+            return;
+        }
+        self.diagnostics.issue(RefreshIssue {
+            tier: r.route.tier,
+            reason,
+            http,
+        });
+        let status = match reason {
+            "unauthorized" | "login_redirect" | "session_ended" => "session_stale",
+            "offline" => "offline",
+            "archive" => "archive-error",
+            _ => "refresh-failed",
+        };
+        self.notify(r, status);
     }
     pub fn lookup(&self, r: &Request) -> Result<Option<Entry>> {
         ensure!(self.db.generation() == r.epoch, "invalidated");
@@ -257,11 +320,11 @@ impl Engine {
         let res = self.send(r).await?;
         if res.status() != 200 {
             self.diagnostics.rejected_response.fetch_add(1, Relaxed);
-            anyhow::bail!("non-success or redirect");
+            return Err(Rejected(response_issue(&res), res.status().as_u16()).into());
         }
         if r.route.local() && deletes_session(res.headers()) {
             self.diagnostics.rejected_response.fetch_add(1, Relaxed);
-            anyhow::bail!("session ended")
+            return Err(Rejected("session_ended", 200).into());
         }
         Ok(res)
     }
@@ -309,10 +372,20 @@ impl Engine {
             bytes.extend_from_slice(&chunk);
         }
         let route = r.route.clone();
+        let reason = if !route.tier.ui()
+            && headers
+                .get("content-type")
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"))
+        {
+            "unexpected_html"
+        } else {
+            "validation"
+        };
         tokio::task::spawn_blocking(move || Entry::validate(&route, 200, headers, bytes))
             .await?
-            .inspect_err(|_| {
+            .map_err(|_| {
                 self.diagnostics.rejected_response.fetch_add(1, Relaxed);
+                Rejected(reason, 200).into()
             })
     }
     pub async fn fetch_and_cache(self: &Arc<Self>, r: Request) -> Result<Live> {
@@ -381,10 +454,9 @@ impl Engine {
                     // complete body + CSP for next time, without reload events.
                     let result = tokio::task::spawn_blocking(move || -> Result<()> {
                         if let Some(expected) = this.db.account(&req.session) {
-                            ensure!(
-                                crate::diff::account(&entry.body).as_ref() == Some(&expected),
-                                "identity changed"
-                            );
+                            if crate::diff::account(&entry.body).as_ref() != Some(&expected) {
+                                return Err(Rejected("identity_unverified", 200).into());
+                            }
                         }
                         if let Some(next) = &entry.version {
                             if this
@@ -401,28 +473,31 @@ impl Engine {
                         Ok(())
                     })
                     .await;
-                    self.notify(
-                        &r,
-                        if matches!(result, Ok(Ok(()))) {
-                            "synced"
-                        } else {
-                            "session_stale"
-                        },
-                    );
+                    match result {
+                        Ok(Ok(())) => self.notify(&r, "synced"),
+                        Ok(Err(e)) if e.is::<Rejected>() => {
+                            self.refresh_issue(&r, "identity_unverified", Some(200))
+                        }
+                        _ => self.refresh_issue(&r, "archive", Some(200)),
+                    }
                     return;
                 }
                 let result = tokio::task::spawn_blocking(move || this.archive(&req, &entry)).await;
                 match result {
                     Ok(Ok(true)) => self.notify(&r, "data-updated"),
                     Ok(Ok(false)) => self.notify(&r, "synced"),
-                    _ => self.notify(&r, "archive-error"),
+                    _ => self.refresh_issue(&r, "archive", Some(200)),
                 }
             }
             Err(e) => {
                 let offline = e
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(|x| x.is_connect() || x.is_timeout());
-                self.notify(&r, if offline { "offline" } else { "session_stale" })
+                if let Some(Rejected(reason, http)) = e.downcast_ref::<Rejected>() {
+                    self.refresh_issue(&r, reason, Some(*http));
+                } else {
+                    self.refresh_issue(&r, if offline { "offline" } else { "request" }, None);
+                }
             }
         }
     }

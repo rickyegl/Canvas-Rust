@@ -275,7 +275,11 @@
   // keep the destination category and timestamp across the document boundary.
   const navKey = "ci:nav-start";
   function destination(url) {
-    if (url.origin !== location.origin || url.search || url.username || url.password) return;
+    if (url.origin !== location.origin || url.username || url.password) return;
+    if (/^\/courses\/\d+\/modules\/items\/\d+\/?$/.test(url.pathname) && !url.search) return "module";
+    if (/^\/courses\/\d+\/pages\/[^/]+$/.test(url.pathname) &&
+        /^\?module_item_id=\d+$/.test(url.search)) return "module";
+    if (url.search) return;
     if (url.pathname === "/") return "dashboard";
     if (/^\/calendar\/?$/.test(url.pathname)) return "calendar";
     if (/^\/courses(?:\/\d+(?:\/(?:modules|assignments|grades|pages|files|syllabus)(?:\/[^/]+)?)?)?\/?$/.test(url.pathname)) return "course";
@@ -445,7 +449,9 @@
         status("UI update available", true);
       } else if (e.status === "synced") status("Synced");
       else if (e.status === "offline") status("Offline", true);
-      else status("Sync paused · Check sign-in", true);
+      else if (e.status === "session_stale") status("Check Canvas sign-in", true);
+      else if (e.status === "archive-error") status("Couldn’t save update", true);
+      else status("Refresh failed · Saved copy", true);
     });
     window.addEventListener("offline", () => status("Offline", true));
     window.addEventListener("online", () => status("Online"));

@@ -64,6 +64,12 @@ Open the floating pill, tap **Record Next Navigation**, then open **Calendario**
 
 **Copy Diagnostics** copies a JSON report containing up to 100 navigation summaries in app memory plus current-page network and error categories. Review before sharing. Reports contain no raw URLs, IDs from Canvas, cookie values, credentials, form data or request bodies. Collection of page summaries pauses on quiz, submission, external tool and sign-in routes. **Clear Diagnostics** clears the app's diagnostic history separately from the archive. Resetting the account session also resets history. The system clipboard is independent. If clipboard access fails, select the fallback report manually.
 
+## Opening a lesson from Modules on Android
+
+Canvas handles the initial module item GET live, including access checks. Android only intercepts the first request of an HTTP redirect chain. When Canvas redirects the top frame to a reading page in the same course with the same numeric `module_item_id`, the client starts that page as a separate navigation so the normal archive policy can run. The first eligible visit saves the lesson. Later visits can read it from SQLite after the live module check. Quiz, file, external tool and assignment redirects continue in WebView. No module gate response or guessed destination is reused.
+
+To check, open the same reading twice from Modules. On the second visit open **DevTools → Performance** and check **Module item**, **Document** and **Tap → first content**. The time before the new navigation can include the module check. **Cache → Last refresh issue** reports the most recent background error observed during a page, using only a tier, reason and optional HTTP status. Background work can finish on a later page. A 401, session deletion or recognized login redirect prompts a sign-in check. Other errors leave the saved copy in place without asking you to log in.
+
 ## Archive behavior
 
 - Dashboard, Calendar, Courses and eligible course HTML have no time limit or asset eviction budget. Visiting a page stores it locally. Reopening a page reads SQLite immediately and refreshes the body and security headers together in the background for next time. This uses a single WebView. A page must still render and may require additional data.
@@ -98,6 +104,6 @@ Before release, test live SSO/MFA, session expiry, account switching, LTI, uploa
 
 A push to main or a manual run on main tests Rust and browser behavior while building a Windows x64 installer and Android ARM64 APK. The publish job creates a separate prerelease for each successful run with checksums and a ZIP copy of the APK. Only this job has repository write access.
 
-For stable Android updates, configure repository Actions secrets `ANDROID_KEYSTORE_BASE64` (a base64-encoded single-key keystore) and `ANDROID_KEYSTORE_PASSWORD` (the same password for the store and key). Keep the key backed up privately. Never add credentials to git. With neither secret configured, the workflow signs an explicitly labeled test APK with a fresh temporary key. Those builds cannot update each other. A partially configured signing setup fails closed.
+For stable Android updates, configure repository Actions secrets `ANDROID_KEYSTORE_BASE64` (a base64-encoded single-key keystore) and `ANDROID_KEYSTORE_PASSWORD` (the same password for the store and key). Keep the key backed up privately. Never add credentials to git. With neither secret configured, the workflow signs an explicitly labeled test APK with a fresh temporary key. Each temporary-key build installs as Canvas Instant Test with a separate number, session and archive. These builds cannot update each other. A partially configured signing setup fails closed.
 
 For a parallel local debug install named Canvas Instant Archive use `node scripts/android.mjs --archive` after Android initialization. Its app data and signing identity are independent of the earlier preview.

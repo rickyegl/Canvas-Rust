@@ -108,6 +108,38 @@ fn html(p: &[&str]) -> bool {
         _ => false,
     }
 }
+/// Only promote the page leg of an actual Canvas module redirect. Never
+/// infer a destination from a module ID or cache the module gate itself.
+pub fn module_page_redirect(source: &str, target: &str) -> bool {
+    let Some(path) = source.strip_prefix(ORIGIN) else {
+        return false;
+    };
+    let source_parts: Vec<_> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
+    let ["", "courses", course, "modules", "items", item] = source_parts.as_slice() else {
+        return false;
+    };
+    if !id(course) || !id(item) {
+        return false;
+    }
+    let Some(page) = Route::classify("GET", target, None) else {
+        return false;
+    };
+    let Some(slug) = page
+        .url
+        .path()
+        .strip_prefix(&format!("/courses/{course}/pages/"))
+    else {
+        return false;
+    };
+    page.tier == Tier::UiHtml
+        && page.local()
+        && !slug.is_empty()
+        && !slug.contains('/')
+        && page.url.as_str() == target
+        && page.url.fragment().is_none()
+        && page.url.query() == Some(format!("module_item_id={item}").as_str())
+}
+
 fn allowed_fields(set: &SelectionSet<'_, String>) -> bool {
     set.items.iter().all(|item| match item {
         Selection::Field(f) => {

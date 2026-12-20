@@ -140,3 +140,20 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeLogout(
         engine.diagnostics.reset();
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeModulePage(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    source: JString<'_>,
+    target: JString<'_>,
+) -> jboolean {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<bool> {
+        let source: String = env.get_string(&source).ok()?.into();
+        let target: String = env.get_string(&target).ok()?.into();
+        Some(crate::policy::module_page_redirect(&source, &target))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(false) as jboolean
+}

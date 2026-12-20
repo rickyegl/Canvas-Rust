@@ -44,6 +44,8 @@ pub struct Resource {
 pub struct Sample {
     tap: Option<u32>,
     request_start: Option<u32>,
+    redirects: Option<u16>,
+    module_item: bool,
     first_byte: Option<u32>,
     response_end: Option<u32>,
     transfer_bytes: Option<u32>,
@@ -85,6 +87,15 @@ struct Record {
     page: Page,
     sample: Sample,
     activity: Counts,
+    #[serde(rename = "lastRefreshIssue", skip_serializing_if = "Option::is_none")]
+    last_refresh_issue: Option<RefreshIssue>,
+}
+// Only native code can supply these bounded categories, never a URL or body.
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct RefreshIssue {
+    pub tier: crate::Tier,
+    pub reason: &'static str,
+    pub http: Option<u16>,
 }
 #[derive(Default)]
 struct History {
@@ -110,6 +121,7 @@ struct Counts {
     rejected_response: u64,
     offline: u64,
     session_stale: u64,
+    refresh_failed: u64,
     archive_error: u64,
 }
 #[derive(Default)]
@@ -127,6 +139,7 @@ pub struct Diagnostics {
     pub rejected_response: AtomicU64,
     pub offline: AtomicU64,
     pub session_stale: AtomicU64,
+    pub refresh_failed: AtomicU64,
     pub archive_error: AtomicU64,
 }
 impl Diagnostics {
@@ -150,6 +163,12 @@ impl Diagnostics {
             },
         ));
     }
+    pub(crate) fn issue(&self, issue: RefreshIssue) {
+        let mut history = self.history.lock();
+        if let Some(record) = history.records.back_mut() {
+            record.last_refresh_issue = Some(issue);
+        }
+    }
     fn counts(&self, from: Counts) -> Counts {
         macro_rules! fields {
             ($($key:ident),*)=>{Counts{$($key:self.$key.load(Relaxed).saturating_sub(from.$key)),*}}
@@ -167,6 +186,7 @@ impl Diagnostics {
             rejected_response,
             offline,
             session_stale,
+            refresh_failed,
             archive_error
         )
     }
@@ -189,6 +209,7 @@ impl Diagnostics {
             &self.rejected_response,
             &self.offline,
             &self.session_stale,
+            &self.refresh_failed,
             &self.archive_error,
         ] {
             counter.store(0, Relaxed);
@@ -226,6 +247,7 @@ impl Diagnostics {
                     .map(|(_, doc)| doc);
                 h.records.push_back(Record {
                     document,
+                    last_refresh_issue: None,
                     id,
                     page,
                     sample: Sample::default(),

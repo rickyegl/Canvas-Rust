@@ -19,7 +19,7 @@ def diagnostics(action):
     if op == "begin":
         seq = len(history) + 1
         history.append(dict(id=seq, page=action["page"], sample={}, activity={},
-                            document=dict(archive=False, prefetch="Ready") if action["page"]=="Calendar" else None))
+                            document=dict(archive=True, prefetch="Unsupported", warm="Served") if action["page"]=="Calendar" else None))
         if armed:
             pinned = seq
         recording = armed
@@ -109,8 +109,8 @@ with sync_playwright() as p:
     tap("pill")
     tap("devtools")
     wait_text("tools-body","Tap → first content")
-    wait_text("tools-body","WebView")
-    wait_text("tools-body","Ready")
+    wait_text("tools-body","Prepared in memory")
+    wait_text("tools-body","Unsupported")
     if os.getenv("DIAG_SCREEN"):
         page.screenshot(path=os.environ["DIAG_SCREEN"])
     tap("tab-network")
@@ -129,7 +129,7 @@ with sync_playwright() as p:
     assert json.loads(a)["recording"]["page"]=="Calendar" and "history" not in json.loads(a)
     assert json.loads(a)["recording"]["tapToFirstContent"] is not None
     recording = json.loads(a)["recording"]
-    assert recording["document"] == {"archive":False, "prefetch":"Ready"}
+    assert recording["document"] == {"archive":True, "prefetch":"Unsupported", "warm":"Served"}
     assert recording["sample"]["transferBytes"] is not None
     assert {"requestStart","responseEnd","prefetched"} <= recording["sample"].keys()
     data=json.loads(b)

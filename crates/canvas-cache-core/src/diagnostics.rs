@@ -76,6 +76,7 @@ pub enum Action {
 struct Document {
     archive: bool,
     prefetch: &'static str,
+    warm: &'static str,
 }
 #[derive(Clone, Copy, Serialize)]
 struct Record {
@@ -131,7 +132,7 @@ pub struct Diagnostics {
 impl Diagnostics {
     // A main-frame decision precedes document_start. Consume it once and
     // discard it if the page changed (for example a redirect during login).
-    pub fn page_decision(&self, calendar: bool, archive: bool, state: i32) {
+    pub fn page_decision(&self, calendar: bool, archive: bool, state: i32, warm: &'static str) {
         let page = if calendar {
             Page::Calendar
         } else {
@@ -146,7 +147,14 @@ impl Diagnostics {
             5 => "Expired",
             _ => "Unknown",
         };
-        self.history.lock().pending = Some((page, Document { archive, prefetch }));
+        self.history.lock().pending = Some((
+            page,
+            Document {
+                archive,
+                prefetch,
+                warm,
+            },
+        ));
     }
     fn counts(&self, from: Counts) -> Counts {
         macro_rules! fields {
@@ -304,21 +312,21 @@ mod tests {
             let report = d.run(Action::Read);
             report["history"].as_array().unwrap().last().unwrap()["document"].clone()
         };
-        d.page_decision(true, false, 2);
+        d.page_decision(true, false, 2, "Cold");
         assert_eq!(
             begin(Page::Calendar),
-            json!({"archive":false,"prefetch":"Ready"})
+            json!({"archive":false,"prefetch":"Ready","warm":"Cold"})
         );
         assert!(begin(Page::Calendar).is_null());
-        d.page_decision(true, false, 1);
+        d.page_decision(true, false, 1, "Cold");
         assert!(begin(Page::Dashboard).is_null());
         assert!(begin(Page::Calendar).is_null());
-        d.page_decision(false, true, 4);
+        d.page_decision(false, true, 4, "Served");
         assert_eq!(
             begin(Page::Dashboard),
-            json!({"archive":true,"prefetch":"Unsupported"})
+            json!({"archive":true,"prefetch":"Unsupported","warm":"Served"})
         );
-        d.page_decision(false, true, 0);
+        d.page_decision(false, true, 0, "Expired");
         d.reset();
         assert!(begin(Page::Dashboard).is_null());
     }

@@ -12,7 +12,7 @@ static BACKEND: OnceLock<(Arc<Engine>, Handle)> = OnceLock::new();
 pub fn install(engine: Arc<Engine>, handle: Handle) {
     let _ = BACKEND.set((engine, handle));
 }
-fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8>> {
+fn intercept(raw: &str, cookie: String, json: &str, main: bool, prefetch: i32) -> Option<Vec<u8>> {
     let (engine, rt) = BACKEND.get()?;
     let Some(route) = Route::classify("GET", raw, None) else {
         engine
@@ -30,7 +30,21 @@ fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8
         return None;
     }
     let request = engine.prepare(route, cookie, headers)?;
-    let entry = if let Some(e) = engine.lookup(&request).ok()? {
+    let entry = if main && request.route.quick_navigation() {
+        // Only the authenticated main-frame GET can consume a prepared page.
+        let prepared = engine.take_page(&request);
+        let reason = prepared.as_ref().err().copied().unwrap_or("Served");
+        let archived = prepared
+            .ok()
+            .or_else(|| engine.lookup(&request).ok().flatten());
+        engine.diagnostics.page_decision(
+            request.route.calendar(),
+            archived.is_some(),
+            prefetch,
+            reason,
+        );
+        archived.or_else(|| rt.block_on(engine.foreground_miss(request)))?
+    } else if let Some(e) = engine.lookup(&request).ok()? {
         if !request.route.tier().ui() {
             let engine = engine.clone();
             rt.spawn(async move { engine.revalidate(request).await });
@@ -55,12 +69,13 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeIntercept(
     cookie: JString<'_>,
     headers: JString<'_>,
     main: jboolean,
+    prefetch: jint,
 ) -> jbyteArray {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let url: String = env.get_string(&url).ok()?.into();
         let cookie: String = env.get_string(&cookie).ok()?.into();
         let headers: String = env.get_string(&headers).ok()?.into();
-        let data = intercept(&url, cookie, &headers, main != 0)?;
+        let data = intercept(&url, cookie, &headers, main != 0, prefetch)?;
         Some(env.byte_array_from_slice(&data).ok()?.into_raw())
     }))
     .ok()
@@ -75,7 +90,9 @@ fn warm(read: Route, cookie: String, headers: crate::Headers) -> Option<()> {
     let request = engine.prepare(read, cookie, headers)?;
     let engine = engine.clone();
     rt.spawn(async move {
-        if matches!(engine.lookup(&request), Ok(None)) {
+        if request.route.quick_navigation() {
+            engine.prepare_page(request).await;
+        } else if matches!(engine.lookup(&request), Ok(None)) {
             let _ = engine.fetch_and_cache(request).await;
         }
     });
@@ -138,16 +155,11 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeWarmMenu(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativePageDecision(
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeClearPrepared(
     _: JNIEnv<'_>,
     _: JObject<'_>,
-    calendar: jboolean,
-    archive: jboolean,
-    state: jint,
 ) {
     if let Some((engine, _)) = BACKEND.get() {
-        engine
-            .diagnostics
-            .page_decision(calendar != 0, archive != 0, state);
+        engine.clear_prepared();
     }
 }

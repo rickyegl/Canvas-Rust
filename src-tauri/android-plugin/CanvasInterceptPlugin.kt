@@ -141,8 +141,8 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
 
 // Wry is final. Delegate first so it records page lifecycle and handles IPC and assets.
 class CanvasClient(private val original: WebViewClient) : WebViewClient() {
-    private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean): ByteArray?
-    private external fun nativePageDecision(calendar: Boolean, archive: Boolean, state: Int)
+    private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean, prefetch: Int): ByteArray?
+    private external fun nativeClearPrepared()
     private external fun nativeWarmMenu(page: String, cookie: String)
     private external fun nativeWarmNavigation(page: String, target: String, cookie: String, userAgent: String, language: String)
     private val origin = "https://experiencia21.tec.mx"
@@ -172,6 +172,7 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
 
     @Suppress("UnsafeOptInUsageError")
     fun clearWarmPages(view: WebView) {
+        nativeClearPrepared()
         navigation++
         val pending = attempts.values.toList()
         attempts.clear()
@@ -233,10 +234,9 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
                     if (!jar.isNullOrEmpty()) nativeWarmMenu(url, jar)
                 }
             }
-            val page = request.isForMainFrame && url in listOf("$origin/", "$origin/calendar", "$origin/calendar/")
-            val state = if (page) attempts[url]?.status() ?: Warm.Cold else Warm.Cold
-            val data = nativeIntercept(url, cookie, JSONObject(request.requestHeaders).toString(), request.isForMainFrame)
-            if (page) nativePageDecision(url != "$origin/", data != null, state.code)
+            val state = if (request.isForMainFrame) attempts[url]?.status() ?: Warm.Cold else Warm.Cold
+            val data = nativeIntercept(url, cookie, JSONObject(request.requestHeaders).toString(),
+                request.isForMainFrame, state.code)
             // null hands the main document back to WebView, including its prefetch cache.
             if (data == null) return null
             val n = ByteBuffer.wrap(data).int

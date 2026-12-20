@@ -357,8 +357,16 @@ function attachDiagnostics({
       }
       const doc = report?.history?.find((r) => r.id === id)?.document;
       if (doc) {
-        row("Document", doc.archive ? "Archive" : "WebView");
-        row("Prefetch at request", doc.prefetch);
+        row(
+          "Document",
+          doc.warm === "Served"
+            ? "Prepared in memory"
+            : doc.archive
+              ? "Archive"
+              : "WebView",
+        );
+        if (doc.warm) row("Rust preparation", doc.warm);
+        row("WebView prefetch", doc.prefetch);
       }
       if (s.prefetched) row("Browser delivery", "Prefetch");
       if (s.requestStart != null && s.firstByte >= s.requestStart)

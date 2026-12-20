@@ -138,6 +138,10 @@ async fn clear_cache(
     course_id: Option<String>,
 ) -> Result<(), String> {
     let db = &s.engine.db;
+    #[cfg(target_os = "android")]
+    if matches!(scope.as_str(), "all" | "ui") {
+        s.engine.clear_prepared();
+    }
     match scope.as_str() {
         "course" => db.clear_course(
             &course_id

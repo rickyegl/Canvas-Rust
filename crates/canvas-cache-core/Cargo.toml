@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
+httpdate = "1"
 bytes = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio.workspace = true

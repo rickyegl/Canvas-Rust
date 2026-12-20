@@ -4,7 +4,11 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
-use reqwest::{redirect::Policy, Client};
+use reqwest::{
+    header::{HeaderMap, SET_COOKIE},
+    redirect::Policy,
+    Client,
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -12,6 +16,39 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, OnceCell, Semaphore};
+
+#[cfg(any(test, target_os = "android"))]
+mod navigation;
+
+// Decline any session deletion. A background request has a private cookie
+// snapshot, never a cookie jar. Normal refresh headers are discarded entirely.
+fn deletes_session(h: &HeaderMap) -> bool {
+    h.get_all(SET_COOKIE).iter().any(|header| {
+        let Ok(raw) = header.to_str() else {
+            return true;
+        };
+        let mut parts = raw.split(';').map(str::trim);
+        let Some((name, value)) = parts.next().and_then(|s| s.split_once('=')) else {
+            return true;
+        };
+        matches!(
+            name,
+            "canvas_session"
+                | "__Host-canvas_session"
+                | "_normandy_session"
+                | "_legacy_normandy_session"
+        ) && (value.trim_matches('"').is_empty()
+            || parts.any(|p| {
+                p.split_once('=').is_some_and(|(key, value)| {
+                    (key.eq_ignore_ascii_case("max-age")
+                        && value.parse::<i64>().is_ok_and(|v| v <= 0))
+                        || (key.eq_ignore_ascii_case("expires")
+                            && httpdate::parse_http_date(value)
+                                .map_or(true, |date| date <= std::time::SystemTime::now()))
+                })
+            }))
+    })
+}
 
 type Miss = Arc<OnceCell<Option<Entry>>>;
 #[derive(Default)]
@@ -51,6 +88,8 @@ pub struct Engine {
     pub(crate) client: Client,
     running: Mutex<HashSet<String>>,
     cold: Mutex<ColdReads>,
+    #[cfg(any(test, target_os = "android"))]
+    prepared: Mutex<navigation::Pages>,
     asset_writes: Arc<Semaphore>,
     events: broadcast::Sender<Event>,
     #[cfg(test)]
@@ -98,6 +137,8 @@ impl Engine {
             client,
             running: Mutex::default(),
             cold: Mutex::default(),
+            #[cfg(any(test, target_os = "android"))]
+            prepared: Mutex::default(),
             asset_writes: Arc::new(Semaphore::new(4)),
             events: broadcast::channel(128).0,
             #[cfg(test)]
@@ -172,7 +213,7 @@ impl Engine {
         self.db.put(r.epoch, &r.key, &r.route, entry)
     }
     // Pass only a typed, allowlisted request. Credentials are never forwarded to asset CDNs.
-    async fn load(&self, r: &Request, miss: bool) -> Result<Entry> {
+    async fn send(&self, r: &Request) -> Result<reqwest::Response> {
         let url = r.route.url.clone();
         #[cfg(test)]
         let url = self.mock.clone().unwrap_or(url);
@@ -202,13 +243,23 @@ impl Engine {
         } else {
             request = request.header("origin", ORIGIN);
         }
-        let mut res = request.send().await?;
+        Ok(request.send().await?)
+    }
+    async fn success(&self, r: &Request) -> Result<reqwest::Response> {
+        let res = self.send(r).await?;
         if res.status() != 200 {
             self.diagnostics.rejected_response.fetch_add(1, Relaxed);
             anyhow::bail!("non-success or redirect");
         }
+        Ok(res)
+    }
+    async fn load(&self, r: &Request) -> Result<Entry> {
+        self.decode(r, self.success(r).await?, MAX_BODY).await
+    }
+    async fn load_miss(self: &Arc<Self>, r: &Request) -> Result<Entry> {
+        let res = self.success(r).await?;
         // Android must let WebView process cookie-setting responses on the native path.
-        if miss && res.headers().contains_key("set-cookie") {
+        if res.headers().contains_key("set-cookie") {
             self.diagnostics.cookie_response.fetch_add(1, Relaxed);
             if r.route.quick_navigation() {
                 self.diagnostics.page_cookie.fetch_add(1, Relaxed);
@@ -216,10 +267,27 @@ impl Engine {
                 self.diagnostics.api_cookie.fetch_add(1, Relaxed);
                 if let Some(key) = r.calendar_fallback() {
                     self.cold.lock().remember(key);
+                    // Preserve a usable Events response for the next visit.
+                    // This consumes bytes already requested, never sends a retry.
+                    if !deletes_session(res.headers()) {
+                        let engine = self.clone();
+                        let request = r.clone();
+                        tokio::spawn(async move {
+                            if let Ok(entry) = engine.decode(&request, res, MAX_BODY).await {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    engine.archive(&request, &entry)
+                                })
+                                .await;
+                            }
+                        });
+                    }
                 }
             }
             anyhow::bail!("requires browser")
         }
+        self.decode(r, res, MAX_BODY).await
+    }
+    async fn decode(&self, r: &Request, mut res: reqwest::Response, limit: usize) -> Result<Entry> {
         let mut headers = Headers::new();
         for &h in RESPONSE_HEADERS {
             let vals = res
@@ -234,7 +302,7 @@ impl Engine {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await? {
-            ensure!(bytes.len() + chunk.len() <= MAX_BODY, "oversize");
+            ensure!(bytes.len() + chunk.len() <= limit, "oversize");
             bytes.extend_from_slice(&chunk);
         }
         let route = r.route.clone();
@@ -274,7 +342,7 @@ impl Engine {
         };
         let result = shared
             .get_or_init(|| async {
-                let entry = self.load(&r, true).await.ok()?;
+                let entry = self.load_miss(&r).await.ok()?;
                 let this = self.clone();
                 let copy = entry.clone();
                 let permit = (r.route.tier == Tier::UiAsset)
@@ -316,7 +384,7 @@ impl Engine {
             return;
         }
         let _lease = Lease(self, r.key.clone());
-        match self.load(&r, false).await {
+        match self.load(&r).await {
             Ok(entry) => {
                 let this = self.clone();
                 let req = r.clone();
@@ -339,7 +407,7 @@ impl Engine {
         ensure!(r.route.tier == Tier::UiHtml, "expected HTML");
         let old = self.lookup(&r)?.and_then(|e| e.version);
         let new = self
-            .load(&r, false)
+            .load(&r)
             .await?
             .version
             .ok_or_else(|| anyhow::anyhow!("no bundles"))?;

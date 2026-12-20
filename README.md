@@ -96,7 +96,7 @@ Before release, test live SSO/MFA, session expiry, account switching, LTI, uploa
 
 ## Automated builds
 
-A push to main or a manual run on main tests Rust and browser behavior, then builds a Windows x64 installer and Android ARM64 APK. The publish job creates a separate prerelease for each successful run with checksums and a ZIP copy of the APK. Only this job has repository write access.
+A push to main or a manual run on main tests Rust and browser behavior while building a Windows x64 installer and Android ARM64 APK. The publish job creates a separate prerelease for each successful run with checksums and a ZIP copy of the APK. Only this job has repository write access.
 
 For stable Android updates, configure repository Actions secrets `ANDROID_KEYSTORE_BASE64` (a base64-encoded single-key keystore) and `ANDROID_KEYSTORE_PASSWORD` (the same password for the store and key). Keep the key backed up privately. Never add credentials to git. With neither secret configured, the workflow signs an explicitly labeled test APK with a fresh temporary key. Those builds cannot update each other. A partially configured signing setup fails closed.
 

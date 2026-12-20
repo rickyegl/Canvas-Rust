@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Canvas Instant",
+  "identifier": "mx.canvasinstant.app",
+  "version": "0.1.0",
+  "build": { "frontendDist": "assets" },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": { "capabilities": ["canvas-remote", "accounts"] }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "android": { "minSdkVersion": 26 }
+  }
+}

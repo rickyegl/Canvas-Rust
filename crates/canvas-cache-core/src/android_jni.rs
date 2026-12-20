@@ -1,0 +1,58 @@
+//! JNI runs on Chromium IO workers. One crossing handles lookup + scheduling or miss.
+use crate::{Engine, Route, Tier};
+use jni::{
+    objects::{JObject, JString},
+    sys::{jboolean, jbyteArray},
+    JNIEnv,
+};
+use std::sync::{Arc, OnceLock};
+use tokio::runtime::Handle;
+
+static BACKEND: OnceLock<(Arc<Engine>, Handle)> = OnceLock::new();
+pub fn install(engine: Arc<Engine>, handle: Handle) {
+    let _ = BACKEND.set((engine, handle));
+}
+fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8>> {
+    let (engine, rt) = BACKEND.get()?;
+    let route = Route::classify("GET", raw, None)?;
+    if main != (route.tier() == Tier::UiHtml) {
+        return None;
+    }
+    let request = engine.prepare(route, cookie, serde_json::from_str(json).ok()?)?;
+    let entry = if let Some(e) = engine.lookup(&request).ok()? {
+        if !request.route.tier().ui() {
+            let engine = engine.clone();
+            rt.spawn(async move { engine.revalidate(request).await });
+        }
+        e
+    } else {
+        rt.block_on(engine.fetch_and_cache(request)).ok()?
+    };
+    let headers = serde_json::to_vec(&entry.headers).ok()?;
+    let mut reply = Vec::with_capacity(4 + headers.len() + entry.body.len());
+    reply.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+    reply.extend(headers);
+    reply.extend_from_slice(&entry.body);
+    Some(reply)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeIntercept(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    url: JString<'_>,
+    cookie: JString<'_>,
+    headers: JString<'_>,
+    main: jboolean,
+) -> jbyteArray {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let url: String = env.get_string(&url).ok()?.into();
+        let cookie: String = env.get_string(&cookie).ok()?.into();
+        let headers: String = env.get_string(&headers).ok()?.into();
+        let data = intercept(&url, cookie, &headers, main != 0)?;
+        Some(env.byte_array_from_slice(&data).ok()?.into_raw())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}

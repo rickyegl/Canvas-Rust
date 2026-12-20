@@ -1,0 +1,140 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background:
+    radial-gradient(ellipse at 90% 0, #dcf5ef, transparent 55%), #f3f6fc;
+  color: #10263e;
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  font:
+    15px/1.48 system-ui,
+    sans-serif;
+  padding: calc(30px + env(safe-area-inset-top)) 16px
+    calc(28px + env(safe-area-inset-bottom));
+}
+main {
+  background: white;
+  max-width: 450px;
+  width: 100%;
+  border: 1px solid #dfe6f0;
+  border-radius: 24px;
+  padding: clamp(22px, 5vw, 38px);
+  box-shadow: 0 22px 62px #16375912;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 700;
+  font-size: 19px;
+  letter-spacing: -0.5px;
+}
+.intro {
+  margin: 36px 0 24px;
+}
+.intro span {
+  font-size: 11px;
+  font-weight: 750;
+  color: #067561;
+  letter-spacing: 1.25px;
+}
+h1 {
+  font-size: clamp(26px, 6vw, 32px);
+  letter-spacing: -1.1px;
+  line-height: 1.12;
+  margin: 7px 0;
+}
+h2,
+label {
+  font-size: 14px;
+  font-weight: 650;
+  margin: 18px 0 2px;
+}
+p,
+footer {
+  color: #536579;
+  margin: 6px 0;
+}
+button,
+summary,
+input {
+  font: inherit;
+  font-weight: 600;
+  border: 1px solid #d3ddea;
+  color: #15324b;
+  background: white;
+  border-radius: 12px;
+  min-height: 48px;
+  width: 100%;
+  margin: 5px 0;
+  cursor: pointer;
+  padding: 12px 15px;
+}
+input {
+  font-weight: 400;
+  cursor: text;
+}
+button.primary {
+  background: #112e4c;
+  color: white;
+  border-color: #112e4c;
+}
+b {
+  float: right;
+  color: #57e9c4;
+}
+button:hover,
+summary:hover {
+  background: #e6f7f4;
+  color: #0b5146;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+summary {
+  list-style: none;
+  border: 0;
+  text-align: center;
+  color: #006d60;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+details,
+section {
+  border-top: 1px solid #e4eaf2;
+  margin-top: 16px;
+}
+form p,
+footer {
+  font-size: 13px;
+  line-height: 1.5;
+}
+footer {
+  margin: 12px 0 0;
+}
+#message {
+  font-size: 14px;
+  color: #006d60;
+  overflow-wrap: anywhere;
+}
+#message.error {
+  color: #9c2b32;
+}
+#list div {
+  display: flex;
+  gap: 8px;
+}
+#list button:first-child {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+#list button:last-child {
+  width: auto;
+  color: #9c2b32;
+  font-size: 13px;
+}

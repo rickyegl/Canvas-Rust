@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; form-action 'none'; base-uri 'none'"
+    />
+    <title>Canvas Instant • Accounts</title>
+    <link rel="stylesheet" href="accounts.css" />
+    <script defer src="accounts.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <svg width="46" height="46" viewBox="0 0 48 48" aria-hidden="true">
+          <rect width="48" height="48" rx="12" fill="#0b203b" />
+          <path
+            d="M36 14a16 16 0 1 0 0 20"
+            stroke="#57e9c4"
+            stroke-width="4.5"
+            fill="none"
+          />
+          <path fill="white" d="M29 10 17 26h7l-4 12 13-17h-7z" /></svg
+        >Canvas Instant
+      </header>
+      <div class="intro">
+        <span>EXPERIENCIA21.TEC.MX</span>
+        <h1>Open your courses</h1>
+        <p>Continue in Canvas with your Tec account.</p>
+      </div>
+      <button class="primary" id="continue">Continue to Canvas <b>→</b></button>
+      <button id="sso">Start a new Tec SSO session</button>
+      <section id="profiles" hidden>
+        <h2>Saved accounts</h2>
+        <div id="list"></div>
+      </section>
+      <details id="add">
+        <summary>Add my API token</summary>
+        <form autocomplete="off">
+          <label for="token">Personal Canvas access token</label>
+          <input
+            id="token"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            type="password"
+            required
+            maxlength="2048"
+            placeholder="Paste your token here"
+          />
+          <p>
+            Use only your own token on a private device. Your device protects it
+            in native credential storage. Anyone using this app can open saved
+            accounts.
+          </p>
+          <button class="primary">Verify and save</button>
+        </form>
+      </details>
+      <div id="message" role="status" aria-live="polite"></div>
+      <footer>
+        Switching accounts or starting a new session clears local coursework and
+        browser sign-in data.
+      </footer>
+    </main>
+  </body>
+</html>

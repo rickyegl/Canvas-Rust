@@ -1,0 +1,14 @@
+{
+  "identifier": "accounts",
+  "description": "Only the bundled local sign-in page can manage native accounts",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-list-accounts",
+    "allow-add-account",
+    "allow-use-account",
+    "allow-remove-account",
+    "allow-start-sso",
+    "allow-resume-session"
+  ]
+}

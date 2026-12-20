@@ -1,0 +1,219 @@
+use crate::{
+    diff::{Entry, MAX_BODY, RESPONSE_HEADERS},
+    Archive, Headers, Route, Tier, ORIGIN,
+};
+use anyhow::{ensure, Result};
+use parking_lot::Mutex;
+use reqwest::{redirect::Policy, Client};
+use serde::Serialize;
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use tokio::sync::broadcast;
+
+#[derive(Clone, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub key: String,
+    pub url: String,
+    pub course_id: Option<String>,
+    pub tier: Tier,
+    pub status: &'static str,
+}
+pub struct Engine {
+    pub db: Archive,
+    pub(crate) client: Client,
+    running: Mutex<HashSet<String>>,
+    events: broadcast::Sender<Event>,
+    #[cfg(test)]
+    pub(crate) mock: Option<url::Url>,
+}
+#[derive(Clone)]
+pub struct Request {
+    pub route: Route,
+    pub epoch: u64,
+    key: String,
+    cookie: String,
+    headers: Headers,
+}
+impl Request {
+    pub fn storage_key(&self) -> &str {
+        &self.key
+    }
+}
+struct Lease<'a>(&'a Engine, String);
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        self.0.running.lock().remove(&self.1);
+    }
+}
+impl Engine {
+    pub fn new(db: Archive) -> Result<Self> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .https_only(true)
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .build()?;
+        Ok(Self {
+            db,
+            client,
+            running: Mutex::default(),
+            events: broadcast::channel(128).0,
+            #[cfg(test)]
+            mock: None,
+        })
+    }
+    pub fn prepare(&self, route: Route, mut cookie: String, headers: Headers) -> Option<Request> {
+        if !route.accepts(&headers) {
+            return None;
+        }
+        if !route.local() {
+            cookie.clear()
+        }
+        let scope = route.scope(&cookie)?;
+        let key = format!("{}:{}", scope, route.key());
+        Some(Request {
+            route,
+            key,
+            cookie,
+            headers,
+            epoch: self.db.generation(),
+        })
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+    fn notify(&self, r: &Request, status: &'static str) {
+        if r.epoch != self.db.generation() {
+            return;
+        }
+        let _ = self.events.send(Event {
+            key: r.route.key.clone(),
+            url: r.route.url().to_owned(),
+            tier: r.route.tier,
+            course_id: r.route.course.clone(),
+            status,
+        });
+    }
+    pub fn lookup(&self, r: &Request) -> Result<Option<Entry>> {
+        ensure!(self.db.generation() == r.epoch, "invalidated");
+        self.db.get(&r.key)
+    }
+    pub fn archive(&self, r: &Request, entry: &Entry) -> Result<bool> {
+        self.db.put(r.epoch, &r.key, &r.route, entry)
+    }
+    // Pass only a typed, allowlisted request. Credentials are never forwarded to asset CDNs.
+    async fn load(&self, r: &Request, miss: bool) -> Result<Entry> {
+        let url = r.route.url.clone();
+        #[cfg(test)]
+        let url = self.mock.clone().unwrap_or(url);
+        let mut request = if let Some(body) = &r.route.body {
+            self.client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("origin", ORIGIN)
+                .body(body.clone())
+        } else {
+            self.client.get(url)
+        };
+        if r.route.local() {
+            request = request.header("cookie", &r.cookie);
+            for (k, v) in &r.headers {
+                if matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "accept"
+                        | "x-csrf-token"
+                        | "x-requested-with"
+                        | "accept-language"
+                        | "user-agent"
+                ) {
+                    request = request.header(k, v);
+                }
+            }
+        } else {
+            request = request.header("origin", ORIGIN);
+        }
+        let mut res = request.send().await?;
+        ensure!(res.status() == 200, "non-success or redirect");
+        // Android must let WebView process cookie-setting responses on the native path.
+        ensure!(
+            !miss || !res.headers().contains_key("set-cookie"),
+            "requires browser"
+        );
+        let mut headers = Headers::new();
+        for &h in RESPONSE_HEADERS {
+            let vals = res
+                .headers()
+                .get_all(h)
+                .iter()
+                .map(|v| v.to_str())
+                .collect::<Result<Vec<_>, _>>()?;
+            if !vals.is_empty() {
+                headers.insert(h.to_string(), vals.join(", "));
+            }
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= MAX_BODY, "oversize");
+            bytes.extend_from_slice(&chunk);
+        }
+        let route = r.route.clone();
+        tokio::task::spawn_blocking(move || Entry::validate(&route, 200, headers, bytes)).await?
+    }
+    pub async fn fetch_and_cache(self: &Arc<Self>, r: Request) -> Result<Entry> {
+        ensure!(
+            r.route.tier != Tier::ApiGraphql,
+            "GraphQL misses use browser"
+        );
+        let entry = self.load(&r, true).await?;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.archive(&r, &entry)?;
+            Ok(entry)
+        })
+        .await?
+    }
+    pub async fn revalidate(self: &Arc<Self>, r: Request) {
+        if r.route.tier.ui() || r.epoch != self.db.generation() {
+            return;
+        }
+        if !self.running.lock().insert(r.key.clone()) {
+            return;
+        }
+        let _lease = Lease(self, r.key.clone());
+        match self.load(&r, false).await {
+            Ok(entry) => {
+                let this = self.clone();
+                let req = r.clone();
+                let result = tokio::task::spawn_blocking(move || this.archive(&req, &entry)).await;
+                match result {
+                    Ok(Ok(true)) => self.notify(&r, "data-updated"),
+                    Ok(Ok(false)) => self.notify(&r, "synced"),
+                    _ => self.notify(&r, "archive-error"),
+                }
+            }
+            Err(e) => {
+                let offline = e
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|x| x.is_connect() || x.is_timeout());
+                self.notify(&r, if offline { "offline" } else { "session_stale" })
+            }
+        }
+    }
+    pub async fn check_ui(&self, r: Request) -> Result<bool> {
+        ensure!(r.route.tier == Tier::UiHtml, "expected HTML");
+        let old = self.lookup(&r)?.and_then(|e| e.version);
+        let new = self
+            .load(&r, false)
+            .await?
+            .version
+            .ok_or_else(|| anyhow::anyhow!("no bundles"))?;
+        if old.as_deref().is_some_and(|v| v != new) {
+            self.db.pending(r.epoch, &new)?;
+            self.notify(&r, "ui-pending");
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+#[cfg(test)]
+mod tests;

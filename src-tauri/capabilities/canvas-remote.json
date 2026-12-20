@@ -1,0 +1,18 @@
+{
+  "identifier": "canvas-remote",
+  "description": "Only the Tec Canvas WebView may use the archive.",
+  "local": false,
+  "remote": { "urls": ["https://experiencia21.tec.mx/*"] },
+  "windows": ["main"],
+  "permissions": [
+    "allow-graphql-swr-lookup",
+    "allow-graphql-cache-store",
+    "allow-get-cache-stats",
+    "allow-open-accounts",
+    "allow-clear-cache",
+    "allow-update-settings",
+    "allow-trigger-ui-update",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

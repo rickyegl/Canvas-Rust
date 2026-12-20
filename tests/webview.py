@@ -1,0 +1,83 @@
+"""Offline Chromium exercise of the real document-start patch with mocked IPC and Canvas."""
+import json
+import os
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+BASE = "https://experiencia21.tec.mx"
+ASSETS = Path(__file__).resolve().parents[1] / "src-tauri" / "assets"
+with sync_playwright() as p:
+    b = p.chromium.launch(executable_path=os.environ.get("CHROMIUM"), headless=True)
+    page = b.new_page(viewport={"width": 360, "height": 780})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    def handle(route):
+        url = route.request.url
+        if url.startswith("https://tauri.localhost/"):
+            file = url.split("/")[-1].split("#")[0] or "index.html"
+            assert file in ("index.html", "accounts.css", "accounts.js")
+            route.fulfill(path=ASSETS / file)
+        elif url.endswith("/api/graphql"):
+            route.fulfill(json={"data": {"from": "network"}})
+        else:
+            route.fulfill(content_type="text/html",body="<html><body><input id='answer'></body></html>")
+    page.route("**/*",handle)
+    page.add_init_script("""
+    const attach=Element.prototype.attachShadow;
+    Element.prototype.attachShadow=function(args){return window.testShadow=attach.call(this,args)};
+    window.calls=[]; window.events={};
+    window.__TAURI_INTERNALS__={
+      transformCallback:fn=>fn,
+      invoke:async (cmd,args)=>{
+        calls.push(cmd);
+        if(cmd==='list_accounts')return {'3':'Test Student'};
+        if(cmd==='get_cache_stats')return {hits:3,misses:2,smart:true,uiBytes:8000,apiBytes:30,lastHitUs:280};
+        if(cmd==='plugin:event|listen')events[args.event]=args.handler;
+        if(cmd==='graphql_swr_lookup')return window.miss?{ticket:1}:{text:'{"data":{"from":"archive"}}',headers:{'content-type':'application/json'}};
+      }
+    };
+    """)
+    page.add_init_script(path=ASSETS / "injected.js")
+    page.goto("https://tauri.localhost/#manage")
+    page.locator("#list button").first.wait_for()
+    assert "Test Student" in page.locator("#list").inner_text()
+    assert page.evaluate("!window.__canvasInstant")
+    page.locator("summary").click()
+    page.fill("#token","mock-only-test")
+    page.locator("form button").click()
+    assert page.input_value("#token") == ""
+    assert page.evaluate("calls.includes('add_account')")
+    page.goto(BASE+"/courses/4")
+    page.wait_for_function("!!events['swr:data-updated']")
+    assert page.evaluate("testShadow.getElementById('pill').textContent.includes('0.28')")
+    page.evaluate("testShadow.getElementById('pill').click()")
+    assert page.evaluate("testShadow.querySelector('section').getBoundingClientRect().left>=0")
+    page.evaluate("testShadow.getElementById('close').click()")
+    def query(q):
+        return page.evaluate("""async query=>(await (await fetch('/api/graphql',
+         {method:'POST',body:JSON.stringify({query})})).json()).data.from""",q)
+    assert query("query A { me { name } }") == "archive"
+    assert query("mutation M { x }") == "network"
+    assert query("subscription S { x }") == "network"
+    assert page.evaluate("calls.filter(c=>c==='graphql_swr_lookup').length") == 1
+    page.evaluate("window.miss=true")
+    assert query("{ me { id } }") == "network"
+    page.wait_for_function("calls.includes('graphql_cache_store')")
+    change="events['swr:data-updated']({payload:{courseId:'4'}})"
+    page.focus("#answer")
+    page.evaluate(change)
+    page.wait_for_timeout(900)
+    assert page.evaluate("window.miss")
+    page.evaluate("document.activeElement.blur()")
+    with page.expect_navigation(timeout=5000):
+        page.evaluate(change+";"+change)
+    page.evaluate("window.flag=true;"+change)
+    page.wait_for_timeout(900)
+    assert page.evaluate("window.flag")
+    page.goto(BASE+"/courses/4/quizzes/2")
+    page.evaluate("window.flag=true;"+change)
+    page.wait_for_timeout(900)
+    assert page.evaluate("window.flag")
+    assert not errors,errors
+    b.close()
+    print("PASS accounts, origin isolation, GraphQL hit/miss/write bypass, typing, cooldown, quiz")

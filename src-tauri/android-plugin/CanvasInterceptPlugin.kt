@@ -1,0 +1,148 @@
+package mx.canvasinstant.app
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.os.Message
+import android.webkit.*
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.nio.ByteBuffer
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+@InvokeArg
+class VaultArgs {
+    lateinit var op: String
+    lateinit var id: String
+    var value: String? = null
+}
+
+@TauriPlugin
+class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
+    private var view: WebView? = null
+    override fun load(webView: WebView) {
+        view = webView
+        val original = webView.webViewClient
+        if (original !is CanvasClient) webView.webViewClient = CanvasClient(original)
+    }
+
+    @Command
+    fun resetSession(invoke: Invoke) {
+        owner.runOnUiThread {
+            view?.clearCache(true)
+            view?.clearHistory()
+            WebStorage.getInstance().deleteAllData()
+            val jar = CookieManager.getInstance()
+            jar.removeAllCookies { jar.flush(); invoke.resolve() }
+        }
+    }
+
+    // Called by native Rust only. Neither Tauri capability grants mobile plugin commands.
+    @Command
+    fun vault(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(VaultArgs::class.java)
+            require(args.id.matches(Regex("[0-9]{1,20}")))
+            val prefs = owner.getSharedPreferences("canvas.accounts", Activity.MODE_PRIVATE)
+            val alias = "mx.canvasinstant.v1." + args.id
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val result = JSObject()
+            if (args.op == "delete") {
+                if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+                check(prefs.edit().remove(alias).commit())
+            } else {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                val key = ks.getKey(alias, null) as? SecretKey ?: run {
+                    require(args.op == "save")
+                    val generator = KeyGenerator.getInstance("AES", "AndroidKeyStore")
+                    generator.init(KeyGenParameterSpec.Builder(alias,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256).build())
+                    generator.generateKey()
+                }
+                when (args.op) {
+                    "save" -> {
+                        cipher.init(Cipher.ENCRYPT_MODE, key)
+                        val encrypted = cipher.iv + cipher.doFinal(requireNotNull(args.value).toByteArray())
+                        check(prefs.edit().putString(alias, Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
+                    }
+                    "read" -> {
+                        val data = Base64.decode(requireNotNull(prefs.getString(alias, null)), Base64.NO_WRAP)
+                        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 0, 12))
+                        result.put("value", String(cipher.doFinal(data, 12, data.size - 12), Charsets.UTF_8))
+                    }
+                    else -> error("Unknown operation")
+                }
+            }
+            invoke.resolve(result)
+        } catch (_: Exception) {
+            invoke.reject("Credential storage unavailable")
+        }
+    }
+}
+
+// Wry is final. Delegate first so it records page lifecycle and handles IPC and assets.
+class CanvasClient(private val original: WebViewClient) : WebViewClient() {
+    private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean): ByteArray?
+    @Volatile private var canvasPage = false
+    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        original.shouldInterceptRequest(view, request)?.let { return it }
+        if (request.method != "GET" || request.url.scheme != "https") return null
+        val host = request.url.host ?: return null
+        val local = host == "experiencia21.tec.mx"
+        if (!local && !host.endsWith(".instructure.com") && host != "du11hjcvx0uqb.cloudfront.net") return null
+        if (!request.isForMainFrame && !canvasPage) return null
+        return try {
+            val url = request.url.toString()
+            val cookie = if (local) CookieManager.getInstance().getCookie(url).orEmpty() else ""
+            val data = nativeIntercept(url, cookie, JSONObject(request.requestHeaders).toString(), request.isForMainFrame) ?: return null
+            val n = ByteBuffer.wrap(data).int
+            require(n in 1..(data.size - 4))
+            val json = JSONObject(String(data, 4, n, Charsets.UTF_8))
+            val headers = json.keys().asSequence().associateWith { json.getString(it) }
+            val type = headers.getValue("content-type")
+            val mime = type.substringBefore(';').trim()
+            val charset = if (mime.startsWith("text/") || mime.contains("json") || mime.contains("javascript"))
+                type.substringAfter("charset=", "UTF-8").substringBefore(';').trim() else null
+            WebResourceResponse(mime, charset, 200, "OK", headers,
+                ByteArrayInputStream(data, 4 + n, data.size - 4 - n))
+        } catch (_: Exception) { null }
+    }
+
+    override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+        canvasPage = url.startsWith("https://experiencia21.tec.mx/")
+        original.onPageStarted(view, url, favicon)
+    }
+    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest) = original.shouldOverrideUrlLoading(v, r)
+    override fun doUpdateVisitedHistory(v: WebView, url: String, reload: Boolean) = original.doUpdateVisitedHistory(v, url, reload)
+    override fun onPageFinished(v: WebView, url: String) = original.onPageFinished(v, url)
+    override fun onReceivedError(v: WebView, r: WebResourceRequest, e: WebResourceError) = original.onReceivedError(v, r, e)
+    override fun onPageCommitVisible(v: WebView, url: String) = original.onPageCommitVisible(v, url)
+    override fun onLoadResource(v: WebView, url: String) = original.onLoadResource(v, url)
+    override fun onReceivedHttpError(v: WebView, r: WebResourceRequest, e: WebResourceResponse) = original.onReceivedHttpError(v, r, e)
+    override fun onReceivedSslError(v: WebView, h: SslErrorHandler, e: android.net.http.SslError) = original.onReceivedSslError(v, h, e)
+    override fun onReceivedClientCertRequest(v: WebView, r: ClientCertRequest) = original.onReceivedClientCertRequest(v, r)
+    override fun onReceivedHttpAuthRequest(v: WebView, h: HttpAuthHandler, host: String, realm: String) = original.onReceivedHttpAuthRequest(v, h, host, realm)
+    override fun onFormResubmission(v: WebView, cancel: Message, resend: Message) = original.onFormResubmission(v, cancel, resend)
+    override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail) = original.onRenderProcessGone(v,d)
+    override fun onScaleChanged(v: WebView, old: Float, new: Float) = original.onScaleChanged(v, old, new)
+    override fun onReceivedLoginRequest(v: WebView, realm: String, account: String?, args: String) = original.onReceivedLoginRequest(v,realm,account,args)
+    override fun shouldOverrideKeyEvent(v: WebView, e: android.view.KeyEvent) = original.shouldOverrideKeyEvent(v,e)
+    override fun onUnhandledKeyEvent(v: WebView, e: android.view.KeyEvent) = original.onUnhandledKeyEvent(v,e)
+    @android.annotation.TargetApi(27)
+    override fun onSafeBrowsingHit(v: WebView, r: WebResourceRequest, t: Int, cb: SafeBrowsingResponse) = original.onSafeBrowsingHit(v,r,t,cb)
+}

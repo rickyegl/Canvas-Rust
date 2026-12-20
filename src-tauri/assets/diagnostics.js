@@ -172,6 +172,14 @@ function attachDiagnostics({
     return {
       ...counts,
       tap: tap() == null ? null : ms(tap()),
+      requestStart: nav?.requestStart ? ms(nav.requestStart) : null,
+      responseEnd: nav?.responseEnd ? ms(nav.responseEnd) : null,
+      transferBytes:
+        typeof nav?.transferSize === "number" ? ms(nav.transferSize) : null,
+      prefetched:
+        typeof nav?.deliveryType === "string"
+          ? nav.deliveryType === "navigational-prefetch"
+          : null,
       firstByte: nav?.responseStart ? ms(nav.responseStart) : null,
       firstContent: value("First content"),
       loaded: value("Page load event"),
@@ -297,8 +305,10 @@ function attachDiagnostics({
     policy: "Outside policy / frame",
     headers: "Request headers",
     noSession: "No eligible session",
-    browser: "Live navigation miss",
+    browser: "WebView handoffs",
     cookieResponse: "Browser cookie required",
+    pageCookie: "Cookie required · main routes",
+    apiCookie: "Cookie required · API",
     rejectedResponse: "Rejected response",
     offline: "Sync offline",
     sessionStale: "Sync response rejected",
@@ -345,7 +355,16 @@ function attachDiagnostics({
         if (s.firstContent != null)
           row("Tap → first content", fmt(s.tap + s.firstContent));
       }
+      const doc = report?.history?.find((r) => r.id === id)?.document;
+      if (doc) {
+        row("Document", doc.archive ? "Archive" : "WebView");
+        row("Prefetch at request", doc.prefetch);
+      }
+      if (s.prefetched) row("Browser delivery", "Prefetch");
+      if (s.requestStart != null && s.firstByte >= s.requestStart)
+        row("Request → first byte", fmt(s.firstByte - s.requestStart));
       row("First byte", fmt(s.firstByte));
+      row("Response end", fmt(s.responseEnd));
       row("First content", fmt(s.firstContent));
       row("Page load", fmt(s.loaded));
       if (s.calendar != null) row("Calendar list", fmt(s.calendar));
@@ -435,7 +454,8 @@ function attachDiagnostics({
       app: "Canvas Instant",
       version: report.version,
       platform: report.platform,
-      units: "ms from navigation start, tap = delay before navigation",
+      units:
+        "ms from navigation start, tap = delay before navigation, transferBytes in bytes",
       ...(only
         ? { recording: pinnedEntry }
         : {

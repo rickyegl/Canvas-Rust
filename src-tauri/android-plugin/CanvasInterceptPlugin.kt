@@ -9,6 +9,15 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import android.os.Message
+import android.os.CancellationSignal
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import androidx.webkit.OutcomeReceiverCompat
+import androidx.webkit.PrefetchException
+import androidx.webkit.Profile
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.util.concurrent.ConcurrentHashMap
 import android.webkit.*
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -75,6 +84,7 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
     @Command
     fun resetSession(invoke: Invoke) {
         owner.runOnUiThread {
+            view?.let { (it.webViewClient as? CanvasClient)?.clearWarmPages(it) }
             view?.clearCache(true)
             view?.clearHistory()
             WebStorage.getInstance().deleteAllData()
@@ -132,10 +142,78 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
 // Wry is final. Delegate first so it records page lifecycle and handles IPC and assets.
 class CanvasClient(private val original: WebViewClient) : WebViewClient() {
     private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean): ByteArray?
+    private external fun nativePageDecision(calendar: Boolean, archive: Boolean, state: Int)
     private external fun nativeWarmMenu(page: String, cookie: String)
     private external fun nativeWarmNavigation(page: String, target: String, cookie: String, userAgent: String, language: String)
     private val origin = "https://experiencia21.tec.mx"
     private val courseHome = Regex("^https://experiencia21\\.tec\\.mx/courses/([0-9]+)/?$")
+    // Codes shared with Diagnostics::page_decision. A successful callback
+    // is readiness only. Chromium decides whether it can reuse the response.
+    private enum class Warm(val code: Int) { Cold(0), Pending(1), Ready(2), Declined(3), Unsupported(4), Expired(5) }
+    private class Attempt {
+        val started = SystemClock.elapsedRealtime()
+        val cancel = CancellationSignal()
+        @Volatile var state = Warm.Pending
+        fun status() = if (SystemClock.elapsedRealtime() - started >= 60_000) Warm.Expired else state
+    }
+    private val attempts = ConcurrentHashMap<String, Attempt>()
+    @Volatile private var navigation = 0L
+    private val sessionNames = setOf("_normandy_session", "canvas_session", "__Host-canvas_session")
+    private fun signedIn(cookie: String) = cookie.split(';').any {
+        it.substringBefore('=').trim() in sessionNames && it.substringAfter('=', "").isNotBlank()
+    }
+
+    @Suppress("UnsafeOptInUsageError")
+    private fun profile(view: WebView): Profile? {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.PROFILE_URL_PREFETCH)) return null
+        return WebViewCompat.getProfile(view)
+    }
+
+    @Suppress("UnsafeOptInUsageError")
+    fun clearWarmPages(view: WebView) {
+        navigation++
+        val pending = attempts.values.toList()
+        attempts.clear()
+        pending.forEach { it.cancel.cancel() }
+        if (pending.isEmpty()) return
+        try {
+            val web = profile(view) ?: return
+            for (target in listOf("/", "/calendar")) {
+                web.clearPrefetchAsync(origin + target, ContextCompat.getMainExecutor(view.context),
+                    object : OutcomeReceiverCompat<Void, PrefetchException> {
+                        override fun onResult(result: Void?) {}
+                        override fun onError(error: PrefetchException) {}
+                    })
+            }
+        } catch (_: RuntimeException) { /* provider no longer supports prefetch */ }
+    }
+
+    @Suppress("UnsafeOptInUsageError")
+    private fun prefetch(view: WebView, url: String, fallback: () -> Unit) {
+        val previous = attempts[url]
+        if (previous?.status() in listOf(Warm.Ready, Warm.Pending)) return
+        previous?.cancel?.cancel()
+        val attempt = Attempt()
+        attempts[url] = attempt
+        try {
+            val web = profile(view)
+            if (web != null) {
+                web.prefetchUrlAsync(url, attempt.cancel, ContextCompat.getMainExecutor(view.context),
+                    object : OutcomeReceiverCompat<Void, PrefetchException> {
+                        override fun onResult(result: Void?) { attempt.state = Warm.Ready }
+                        override fun onError(error: PrefetchException) {
+                            attempt.state = Warm.Declined
+                            if (attempts[url] === attempt && !attempt.cancel.isCanceled) fallback()
+                        }
+                    })
+                return
+            }
+            attempt.state = Warm.Unsupported
+        } catch (_: RuntimeException) { attempt.state = Warm.Declined }
+        fallback()
+    }
+
     @Volatile private var canvasPage = false
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         original.shouldInterceptRequest(view, request)?.let { return it }
@@ -155,7 +233,12 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
                     if (!jar.isNullOrEmpty()) nativeWarmMenu(url, jar)
                 }
             }
-            val data = nativeIntercept(url, cookie, JSONObject(request.requestHeaders).toString(), request.isForMainFrame) ?: return null
+            val page = request.isForMainFrame && url in listOf("$origin/", "$origin/calendar", "$origin/calendar/")
+            val state = if (page) attempts[url]?.status() ?: Warm.Cold else Warm.Cold
+            val data = nativeIntercept(url, cookie, JSONObject(request.requestHeaders).toString(), request.isForMainFrame)
+            if (page) nativePageDecision(url != "$origin/", data != null, state.code)
+            // null hands the main document back to WebView, including its prefetch cache.
+            if (data == null) return null
             val n = ByteBuffer.wrap(data).int
             require(n in 1..(data.size - 4))
             val json = JSONObject(String(data, 4, n, Charsets.UTF_8))
@@ -171,6 +254,10 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
 
     override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
         canvasPage = url.startsWith("https://experiencia21.tec.mx/")
+        navigation++
+        if (!canvasPage || url.removePrefix(origin).substringBefore('?').split('/').any {
+                it.lowercase() in setOf("logout", "login", "oauth", "saml", "session", "sessions")
+            }) clearWarmPages(view)
         original.onPageStarted(view, url, favicon)
     }
     override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest) = original.shouldOverrideUrlLoading(v, r)
@@ -182,6 +269,8 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
         val page = url.substringBefore('#')
         if (page != "$origin/" && page != "$origin/calendar" && page != "$origin/calendar/" &&
             page != "$origin/courses" && !courseHome.matches(page)) return
+        attempts.remove(page)?.cancel?.cancel()
+        val epoch = navigation
         val agent = v.settings.userAgentString
         val language = v.resources.configuration.locales[0].toLanguageTag()
         // Never block the UI thread on cookie storage or the network.
@@ -189,8 +278,19 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
             val cookies = CookieManager.getInstance()
             for (target in listOf("/", "/calendar")) {
                 if (page.trimEnd('/') == (origin + target).trimEnd('/')) continue
-                val cookie = cookies.getCookie(origin + target)
-                if (!cookie.isNullOrEmpty()) nativeWarmNavigation(page, target, cookie, agent, language)
+                val destination = origin + target
+                if (!signedIn(cookies.getCookie(destination).orEmpty())) continue
+                v.post {
+                    if (epoch == navigation && v.isAttachedToWindow && v.url?.substringBefore('#') == page) {
+                        prefetch(v, destination) {
+                            CompletableFuture.runAsync {
+                                val live = cookies.getCookie(destination).orEmpty()
+                                if (epoch == navigation && signedIn(live))
+                                    nativeWarmNavigation(page, target, live, agent, language)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

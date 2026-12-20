@@ -1,7 +1,7 @@
 use crate::{diff::Entry, Route};
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -119,13 +119,17 @@ impl Archive {
  CREATE INDEX IF NOT EXISTS by_usage ON entries(tier,byte_size);
  CREATE INDEX IF NOT EXISTS lru ON entries(last_accessed_at);
  CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-        let tx = writer.transaction()?;
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::evict(&tx, true, limits.ui)?;
         Self::evict(&tx, false, limits.api)?;
         tx.commit()?;
         let reader = Connection::open(path)?;
         reader.busy_timeout(Duration::ZERO)?;
         reader.execute_batch("PRAGMA query_only=ON; PRAGMA mmap_size=268435456;")?;
+        // Open the WAL snapshot and load the schema before any worker writes.
+        reader
+            .query_row("SELECT 1 FROM entries LIMIT 1", [], |_| Ok(()))
+            .optional()?;
         Ok(Self {
             calendar: Mutex::default(),
             buffers: Mutex::default(),
@@ -226,7 +230,7 @@ impl Archive {
     }
     pub fn flush_accesses(&self) -> Result<()> {
         let mut w = self.writer.lock();
-        let tx = w.transaction()?;
+        let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.flush(&tx)?;
         tx.commit()?;
         Ok(())
@@ -245,7 +249,7 @@ impl Archive {
                 Some((key.to_owned(), std::time::Instant::now(), entry.clone()));
             return Ok(false);
         }
-        let tx = w.transaction()?;
+        let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let old: Option<(String, String)> = tx
             .query_row(
                 "SELECT body_hash,headers_json FROM entries WHERE cache_key=?1",
@@ -314,7 +318,7 @@ impl Archive {
     }
     fn invalidate(&self, sql: &str, course: Option<&str>, ui: bool) -> Result<()> {
         let mut w = self.writer.lock();
-        let tx = w.transaction()?;
+        let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
         *self.buffers.lock() = Buffers::default();
         *self.calendar.lock() = None;
         self.generation
@@ -361,7 +365,7 @@ impl Archive {
     }
     pub fn activate_update(&self) -> Result<()> {
         let mut w = self.writer.lock();
-        let tx = w.transaction()?;
+        let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let v = meta(&tx, "pending_ui_version")?
             .ok_or_else(|| anyhow::anyhow!("no pending version"))?;
         *self.buffers.lock() = Buffers::default();

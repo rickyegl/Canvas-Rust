@@ -22,6 +22,20 @@ struct ColdReads {
     bypass: HashMap<(u64, String), Instant>,
 }
 
+impl ColdReads {
+    fn remember(&mut self, key: (u64, String)) {
+        if self.bypass.len() >= 256 {
+            self.bypass.clear();
+        }
+        self.bypass.insert(key, Instant::now());
+    }
+    fn eligible(&self, key: &(u64, String)) -> bool {
+        self.bypass
+            .get(key)
+            .is_none_or(|time| time.elapsed() >= Duration::from_secs(90))
+    }
+}
+
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -51,6 +65,15 @@ pub struct Request {
     headers: Headers,
 }
 impl Request {
+    // Canvas can send several date ranges at once. Only share a browser
+    // fallback decision, never cache keys, in-flight reads, or event data.
+    fn calendar_fallback(&self) -> Option<(u64, String)> {
+        if self.route.tier != Tier::ApiRest || self.route.url.path() != "/api/v1/calendar_events" {
+            return None;
+        }
+        let (scope, _) = self.key.split_once(':')?;
+        Some((self.epoch, format!("{scope}:calendar-needs-browser")))
+    }
     pub fn storage_key(&self) -> &str {
         &self.key
     }
@@ -187,6 +210,14 @@ impl Engine {
         // Android must let WebView process cookie-setting responses on the native path.
         if miss && res.headers().contains_key("set-cookie") {
             self.diagnostics.cookie_response.fetch_add(1, Relaxed);
+            if r.route.quick_navigation() {
+                self.diagnostics.page_cookie.fetch_add(1, Relaxed);
+            } else if r.route.tier == Tier::ApiRest {
+                self.diagnostics.api_cookie.fetch_add(1, Relaxed);
+                if let Some(key) = r.calendar_fallback() {
+                    self.cold.lock().remember(key);
+                }
+            }
             anyhow::bail!("requires browser")
         }
         let mut headers = Headers::new();
@@ -233,9 +264,10 @@ impl Engine {
         let shared = {
             let mut cold = self.cold.lock();
             ensure!(
-                cold.bypass
-                    .get(&key)
-                    .is_none_or(|time| time.elapsed() >= Duration::from_secs(90)),
+                cold.eligible(&key)
+                    && r.calendar_fallback()
+                        .as_ref()
+                        .is_none_or(|k| cold.eligible(k)),
                 "browser fallback"
             );
             cold.active.entry(key.clone()).or_default().clone()
@@ -270,10 +302,7 @@ impl Engine {
         {
             cold.active.remove(&key);
             if result.is_none() {
-                if cold.bypass.len() >= 256 {
-                    cold.bypass.clear();
-                }
-                cold.bypass.insert(key.clone(), Instant::now());
+                cold.remember(key.clone());
             }
         }
         ensure!(key.0 == self.db.generation(), "invalidated");

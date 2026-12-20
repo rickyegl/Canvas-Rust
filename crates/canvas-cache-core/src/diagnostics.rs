@@ -43,7 +43,11 @@ pub struct Resource {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Sample {
     tap: Option<u32>,
+    request_start: Option<u32>,
     first_byte: Option<u32>,
+    response_end: Option<u32>,
+    transfer_bytes: Option<u32>,
+    prefetched: Option<bool>,
     first_content: Option<u32>,
     loaded: Option<u32>,
     calendar: Option<u32>,
@@ -69,7 +73,13 @@ pub enum Action {
     Read,
 }
 #[derive(Clone, Copy, Serialize)]
+struct Document {
+    archive: bool,
+    prefetch: &'static str,
+}
+#[derive(Clone, Copy, Serialize)]
 struct Record {
+    document: Option<Document>,
     id: u64,
     page: Page,
     sample: Sample,
@@ -78,6 +88,7 @@ struct Record {
 #[derive(Default)]
 struct History {
     next: u64,
+    pending: Option<(Page, Document)>,
     records: VecDeque<Record>,
     armed: bool,
     pinned: Option<u64>,
@@ -93,6 +104,8 @@ struct Counts {
     no_session: u64,
     browser: u64,
     cookie_response: u64,
+    page_cookie: u64,
+    api_cookie: u64,
     rejected_response: u64,
     offline: u64,
     session_stale: u64,
@@ -108,12 +121,33 @@ pub struct Diagnostics {
     pub no_session: AtomicU64,
     pub browser: AtomicU64,
     pub cookie_response: AtomicU64,
+    pub page_cookie: AtomicU64,
+    pub api_cookie: AtomicU64,
     pub rejected_response: AtomicU64,
     pub offline: AtomicU64,
     pub session_stale: AtomicU64,
     pub archive_error: AtomicU64,
 }
 impl Diagnostics {
+    // A main-frame decision precedes document_start. Consume it once and
+    // discard it if the page changed (for example a redirect during login).
+    pub fn page_decision(&self, calendar: bool, archive: bool, state: i32) {
+        let page = if calendar {
+            Page::Calendar
+        } else {
+            Page::Dashboard
+        };
+        let prefetch = match state {
+            0 => "Cold",
+            1 => "Pending",
+            2 => "Ready",
+            3 => "Declined",
+            4 => "Unsupported",
+            5 => "Expired",
+            _ => "Unknown",
+        };
+        self.history.lock().pending = Some((page, Document { archive, prefetch }));
+    }
     fn counts(&self, from: Counts) -> Counts {
         macro_rules! fields {
             ($($key:ident),*)=>{Counts{$($key:self.$key.load(Relaxed).saturating_sub(from.$key)),*}}
@@ -126,6 +160,8 @@ impl Diagnostics {
             no_session,
             browser,
             cookie_response,
+            page_cookie,
+            api_cookie,
             rejected_response,
             offline,
             session_stale,
@@ -146,6 +182,8 @@ impl Diagnostics {
             &self.no_session,
             &self.browser,
             &self.cookie_response,
+            &self.page_cookie,
+            &self.api_cookie,
             &self.rejected_response,
             &self.offline,
             &self.session_stale,
@@ -179,7 +217,13 @@ impl Diagnostics {
                     h.records.pop_front();
                 }
                 let activity = self.counts(h.baseline.unwrap_or_default());
+                let document = match (page, h.pending.take()) {
+                    (Page::Calendar, Some((Page::Calendar, doc)))
+                    | (Page::Dashboard, Some((Page::Dashboard, doc))) => Some(doc),
+                    _ => None,
+                };
                 h.records.push_back(Record {
+                    document,
                     id,
                     page,
                     sample: Sample::default(),
@@ -251,6 +295,32 @@ mod tests {
         d.run(Action::Clear);
         assert_eq!(d.run(Action::Read)["total"]["misses"], 0);
         assert_eq!(page()["id"], 103);
+    }
+    #[test]
+    fn document_decisions_are_single_use_and_do_not_survive_redirects_or_reset() {
+        let d = Diagnostics::default();
+        let begin = |page| {
+            d.run(Action::Begin { page });
+            let report = d.run(Action::Read);
+            report["history"].as_array().unwrap().last().unwrap()["document"].clone()
+        };
+        d.page_decision(true, false, 2);
+        assert_eq!(
+            begin(Page::Calendar),
+            json!({"archive":false,"prefetch":"Ready"})
+        );
+        assert!(begin(Page::Calendar).is_null());
+        d.page_decision(true, false, 1);
+        assert!(begin(Page::Dashboard).is_null());
+        assert!(begin(Page::Calendar).is_null());
+        d.page_decision(false, true, 4);
+        assert_eq!(
+            begin(Page::Dashboard),
+            json!({"archive":true,"prefetch":"Unsupported"})
+        );
+        d.page_decision(false, true, 0);
+        d.reset();
+        assert!(begin(Page::Dashboard).is_null());
     }
     #[test]
     fn rejects_arbitrary_text_and_unknown_fields() {

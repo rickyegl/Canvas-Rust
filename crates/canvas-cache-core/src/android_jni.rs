@@ -2,7 +2,7 @@
 use crate::{Engine, Route, Tier};
 use jni::{
     objects::{JObject, JString},
-    sys::{jboolean, jbyteArray},
+    sys::{jboolean, jbyteArray, jint},
     JNIEnv,
 };
 use std::sync::{Arc, OnceLock};
@@ -135,4 +135,19 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeWarmMenu(
             ]),
         )
     }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativePageDecision(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    calendar: jboolean,
+    archive: jboolean,
+    state: jint,
+) {
+    if let Some((engine, _)) = BACKEND.get() {
+        engine
+            .diagnostics
+            .page_decision(calendar != 0, archive != 0, state);
+    }
 }

@@ -18,7 +18,8 @@ def diagnostics(action):
     op = action["op"]
     if op == "begin":
         seq = len(history) + 1
-        history.append(dict(id=seq, page=action["page"], sample={}, activity={}))
+        history.append(dict(id=seq, page=action["page"], sample={}, activity={},
+                            document=dict(archive=False, prefetch="Ready") if action["page"]=="Calendar" else None))
         if armed:
             pinned = seq
         recording = armed
@@ -108,6 +109,8 @@ with sync_playwright() as p:
     tap("pill")
     tap("devtools")
     wait_text("tools-body","Tap → first content")
+    wait_text("tools-body","WebView")
+    wait_text("tools-body","Ready")
     if os.getenv("DIAG_SCREEN"):
         page.screenshot(path=os.environ["DIAG_SCREEN"])
     tap("tab-network")
@@ -125,6 +128,10 @@ with sync_playwright() as p:
     assert all(s not in a+b for s in [SECRET,"8378328","https://","Bearer","access_token"])
     assert json.loads(a)["recording"]["page"]=="Calendar" and "history" not in json.loads(a)
     assert json.loads(a)["recording"]["tapToFirstContent"] is not None
+    recording = json.loads(a)["recording"]
+    assert recording["document"] == {"archive":False, "prefetch":"Ready"}
+    assert recording["sample"]["transferBytes"] is not None
+    assert {"requestStart","responseEnd","prefetched"} <= recording["sample"].keys()
     data=json.loads(b)
     assert len(data["history"])==2 and data["history"][-1]["sample"]["warnings"]==1
     assert data["history"][-1]["sample"]["slow"][0]["kind"]=="Events"

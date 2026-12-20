@@ -170,6 +170,8 @@ async fn course_menu_warmup_shares_one_get_and_remembers_browser_only_responses(
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(e.lookup(&request()).unwrap().is_none());
+    assert_eq!(e.diagnostics.api_cookie.load(Ordering::Relaxed), 1);
+    assert_eq!(e.diagnostics.page_cookie.load(Ordering::Relaxed), 0);
     e.db.clear_api().unwrap();
     assert!(e.fetch_and_cache(request()).await.is_ok());
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -242,4 +244,54 @@ async fn dashboard_and_calendar_never_wait_for_an_inflight_warmup() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     server.abort();
+}
+
+#[tokio::test]
+async fn calendar_cookie_handoff_applies_only_to_misses_in_the_same_session_and_epoch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/",
+        get(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { ([("set-cookie", "example=1; HttpOnly")], "[]") }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let mut e =
+        Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
+    e.client = Client::builder().no_proxy().build().unwrap();
+    e.mock = Some(format!("http://{addr}/").parse().unwrap());
+    let e = Arc::new(e);
+    let probe = |path: &str, session: &str| {
+        let route = Route::classify("GET", &format!("{ORIGIN}{path}"), None).unwrap();
+        let r = e
+            .prepare(route, format!("canvas_session={session}"), Headers::new())
+            .unwrap();
+        e.fetch_and_cache(r)
+    };
+    assert!(probe("/api/v1/calendar_events?page=1", "one")
+        .await
+        .is_err());
+    assert!(probe("/api/v1/calendar_events?page=2", "one")
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(probe("/api/v1/calendar_events?page=2", "two")
+        .await
+        .is_err());
+    assert!(probe("/api/v1/courses", "one").await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    e.db.clear_api().unwrap();
+    assert!(probe("/api/v1/calendar_events?page=2", "one")
+        .await
+        .is_err());
+    assert!(probe("/calendar", "one").await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(e.diagnostics.api_cookie.load(Ordering::Relaxed), 4);
+    assert_eq!(e.diagnostics.page_cookie.load(Ordering::Relaxed), 1);
+    task.abort();
 }

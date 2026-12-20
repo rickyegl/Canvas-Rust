@@ -40,13 +40,19 @@ unsafe fn inspect(req: &ICoreWebView2WebResourceRequest) -> Option<(Route, Heade
         "authorization",
         "origin",
         "sec-fetch-site",
+        "sec-fetch-dest",
+        "referer",
         "if-range",
         "x-canvas-user-id",
     ]
     .iter()
     .filter_map(|&k| read(k).map(|v| (k.to_owned(), v)))
     .collect();
-    if !route.accepts(&headers) {
+    if !route.accepts(&headers)
+        || (route.calendar()
+            && headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
+            && !route.accepts_frame(&headers))
+    {
         return None;
     }
     let cookie = read("cookie").unwrap_or_default();

@@ -258,6 +258,30 @@
   // A database hit describes a single resource, not the screen. Measure the
   // document and the two mobile UI milestones independently, without URLs.
   const timings = new Map();
+  // Only observe direct child frames from their parent. Never inject into an
+  // external tool or read its content. Load is separate from widget readiness.
+  const frameLoads = new WeakMap();
+  document.addEventListener("load", (event) => {
+    const frame = event.target;
+    if (!(frame instanceof HTMLIFrameElement) || !frame.src || frame.src === "about:blank") return;
+    frameLoads.set(frame, performance.now());
+    const doc = frame.contentDocument;
+    if (doc?.location.origin === location.origin && /^\/calendar\/?$/.test(doc.location.pathname))
+      watchContent(doc.getElementById("calendar-list-holder"), "li", "Embedded calendar list", 0);
+  }, true);
+  function frameTimes() {
+    let count = 0, pending = 0, last = 0;
+    for (const frame of document.querySelectorAll("iframe[src]")) {
+      if (!frame.src || frame.src === "about:blank" || frame.offsetWidth < 50 || frame.offsetHeight < 50) continue;
+      count++;
+      const time = frameLoads.get(frame);
+      if (time) last = Math.max(last, time);
+      else pending++;
+    }
+    if (!count) return "";
+    return "\nFrame loads  ·  " + (count - pending) + "/" + count +
+      (last ? "\nLast frame at  ·  " + Math.round(last) + " ms" : "");
+  }
   function watchContent(container, selector, name, start) {
     if (!container) return;
     const observer = new MutationObserver(check);
@@ -272,7 +296,7 @@
     check();
   }
   function monitorPage() {
-    if (location.pathname === "/calendar")
+    if (/^\/calendar\/?$/.test(location.pathname))
       watchContent(document.getElementById("calendar-list-holder"), "li", "Calendar list", 0);
     const menu = document.getElementById("mobileContextNavContainer");
     if (!menu || !course()) return;
@@ -307,7 +331,7 @@
       " misses" +
       (s.hits
         ? "\nLast SQLite hit  ·  " + (s.lastHitUs / 1000).toFixed(2) + " ms"
-        : "") + pageTimes();
+        : "") + pageTimes() + frameTimes();
     mode.textContent = smart ? "✓ Smart Auto-Reload" : "✓ Tap Banner";
     check.textContent = pending ? "Update UI version" : "Check UI version";
     clearCourse.hidden = !course();

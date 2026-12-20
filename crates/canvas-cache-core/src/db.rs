@@ -70,6 +70,9 @@ impl Buffers {
     }
 }
 pub struct Archive {
+    // Calendar HTML can embed a private iCal feed URL and selected calendars.
+    // Keep one short-lived shell in memory, never in the persistent UI archive.
+    calendar: Mutex<Option<(String, std::time::Instant, Entry)>>,
     buffers: Mutex<Buffers>,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
@@ -124,6 +127,7 @@ impl Archive {
         reader.busy_timeout(Duration::ZERO)?;
         reader.execute_batch("PRAGMA query_only=ON; PRAGMA mmap_size=268435456;")?;
         Ok(Self {
+            calendar: Mutex::default(),
             buffers: Mutex::default(),
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
@@ -180,6 +184,15 @@ impl Archive {
             Ok(None)
         }
     }
+    pub(crate) fn calendar(&self, key: &str) -> Option<Entry> {
+        let mut slot = self.calendar.lock();
+        let (stored, time, entry) = slot.as_ref()?;
+        if stored != key || time.elapsed() >= Duration::from_secs(300) {
+            *slot = None;
+            return None;
+        }
+        Some(entry.clone())
+    }
     fn evict(tx: &Transaction<'_>, ui: bool, budget: u64) -> Result<()> {
         let mut size = total(tx, ui)?;
         if size <= budget {
@@ -227,6 +240,11 @@ impl Archive {
         );
         let mut w = self.writer.lock();
         ensure!(epoch == self.generation(), "invalidated request");
+        if route.calendar() {
+            *self.calendar.lock() =
+                Some((key.to_owned(), std::time::Instant::now(), entry.clone()));
+            return Ok(false);
+        }
         let tx = w.transaction()?;
         let old: Option<(String, String)> = tx
             .query_row(
@@ -298,6 +316,7 @@ impl Archive {
         let mut w = self.writer.lock();
         let tx = w.transaction()?;
         *self.buffers.lock() = Buffers::default();
+        *self.calendar.lock() = None;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.flush(&tx)?;
@@ -346,6 +365,7 @@ impl Archive {
         let v = meta(&tx, "pending_ui_version")?
             .ok_or_else(|| anyhow::anyhow!("no pending version"))?;
         *self.buffers.lock() = Buffers::default();
+        *self.calendar.lock() = None;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         tx.execute(

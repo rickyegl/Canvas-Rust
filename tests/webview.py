@@ -69,6 +69,26 @@ with sync_playwright() as p:
     page.evaluate("""document.getElementById("calendar-list-holder").innerHTML='<ul><li>Test</li></ul>'""")
     page.evaluate("testShadow.getElementById('pill').click()")
     page.wait_for_function("testShadow.querySelector('output').textContent.includes('Calendar list')")
+    # A calendar inside Canvas and an unrelated cross-origin embed. Only the
+    # parent receives UI. The timing display must not reveal the frame URLs.
+    page.goto(BASE+"/courses/4/pages/calendar")
+    page.evaluate("""() => Promise.all(['/calendar','https://example.org/private'].map(src =>
+      new Promise(resolve => {
+        const frame=document.createElement('iframe');
+        frame.onload=()=>resolve(true);
+        frame.src=src;
+        document.body.append(frame);
+      })
+    ))""")
+    assert len(page.frames) == 3
+    for child in page.frames[1:]:
+        assert child.evaluate("!window.__canvasInstant")
+    page.frame(url=BASE+"/calendar").evaluate(
+        """document.getElementById('calendar-list-holder').innerHTML='<ul><li>Course</li></ul>'""")
+    page.evaluate("testShadow.getElementById('pill').click()")
+    page.wait_for_function("testShadow.querySelector('output').textContent.includes('Embedded calendar list')", timeout=3000)
+    timing = page.evaluate("testShadow.querySelector('output').textContent")
+    assert "2/2" in timing and "Last frame at" in timing and "example.org" not in timing, timing
     page.goto(BASE+"/courses/4")
     page.wait_for_function("!!events['swr:data-updated']")
     assert page.evaluate("testShadow.getElementById('pill').textContent.includes('0.28')")

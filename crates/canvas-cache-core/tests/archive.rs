@@ -364,3 +364,57 @@ fn menu_and_calendar_only_use_safe_gets() {
     }
     assert!(Route::classify("POST", &format!("{ORIGIN}/calendar"), None).is_none());
 }
+
+#[test]
+fn embedded_calendar_requires_same_origin_and_keeps_private_feed_out_of_sqlite() {
+    let calendar = get("/calendar").unwrap();
+    let h = Headers::from([
+        ("Sec-Fetch-Site".into(), "same-origin".into()),
+        ("Sec-Fetch-Dest".into(), "iframe".into()),
+        ("Referer".into(), format!("{ORIGIN}/courses/42")),
+    ]);
+    assert!(calendar.accepts_frame(&h));
+    for key in h.keys() {
+        let mut missing = h.clone();
+        missing.remove(key);
+        assert!(!calendar.accepts_frame(&missing));
+    }
+    for (key, val) in [
+        ("Sec-Fetch-Site", "cross-site"),
+        ("Referer", "https://experiencia21.tec.mx.example.org/"),
+        ("Authorization", "Bearer test"),
+    ] {
+        let mut bad = h.clone();
+        bad.insert(key.into(), val.into());
+        assert!(!calendar.accepts_frame(&bad));
+    }
+    assert!(!get("/courses/42").unwrap().accepts_frame(&h));
+    assert!(get("/%63alendar").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar");
+    let e = Engine::new(Archive::open(&path, Limits::default()).unwrap()).unwrap();
+    let req = |user: &str| {
+        e.prepare(
+            calendar.clone(),
+            format!("canvas_session={user}"),
+            h.clone(),
+        )
+        .unwrap()
+    };
+    let r = req("one");
+    let entry = Entry::validate(
+        &calendar,
+        200,
+        Headers::from([("content-type".into(), "text/html".into())]),
+        br#"<div class="ic-app"><input id="calendar-feed-url-input" value="private.ics"></div>"#
+            .to_vec(),
+    )
+    .unwrap();
+    e.archive(&r, &entry).unwrap();
+    assert_eq!(e.lookup(&r).unwrap().unwrap().body, entry.body);
+    assert_eq!(e.db.stats().unwrap().ui_bytes, 0);
+    assert!(e.lookup(&req("two")).unwrap().is_none());
+    e.archive(&r, &entry).unwrap();
+    e.db.clear_all().unwrap();
+    assert!(e.lookup(&req("one")).unwrap().is_none());
+}

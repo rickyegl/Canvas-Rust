@@ -113,6 +113,9 @@ impl Engine {
     }
     pub fn lookup(&self, r: &Request) -> Result<Option<Entry>> {
         ensure!(self.db.generation() == r.epoch, "invalidated");
+        if r.route.calendar() {
+            return Ok(self.db.calendar(&r.key));
+        }
         self.db.get(&r.key)
     }
     pub fn archive(&self, r: &Request, entry: &Entry) -> Result<bool> {

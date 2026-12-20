@@ -15,10 +15,11 @@ pub fn install(engine: Arc<Engine>, handle: Handle) {
 fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8>> {
     let (engine, rt) = BACKEND.get()?;
     let route = Route::classify("GET", raw, None)?;
-    if main != (route.tier() == Tier::UiHtml) {
+    let headers = serde_json::from_str(json).ok()?;
+    if main != (route.tier() == Tier::UiHtml) && !route.accepts_frame(&headers) {
         return None;
     }
-    let request = engine.prepare(route, cookie, serde_json::from_str(json).ok()?)?;
+    let request = engine.prepare(route, cookie, headers)?;
     let entry = if let Some(e) = engine.lookup(&request).ok()? {
         if !request.route.tier().ui() {
             let engine = engine.clone();

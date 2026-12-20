@@ -223,7 +223,11 @@ impl Route {
                 return None;
             }
             Tier::ApiRest
-        } else if local && html(&parts) && (parts != ["calendar"] || url.query().is_none()) {
+        } else if local
+            && html(&parts)
+            && (parts != ["calendar"]
+                || (url.path().trim_end_matches('/') == "/calendar" && url.query().is_none()))
+        {
             Tier::UiHtml
         } else if [".js", ".css", ".woff2", ".svg", ".png", ".webp"]
             .iter()
@@ -285,6 +289,22 @@ impl Route {
     }
     pub fn course(&self) -> Option<&str> {
         self.course.as_deref()
+    }
+    pub fn calendar(&self) -> bool {
+        self.tier == Tier::UiHtml && self.url.path().trim_end_matches('/') == "/calendar"
+    }
+    pub fn accepts_frame(&self, h: &Headers) -> bool {
+        let header = |name: &str| {
+            h.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        self.calendar()
+            && header("sec-fetch-dest") == Some("iframe")
+            && header("sec-fetch-site") == Some("same-origin")
+            && header("referer")
+                .is_some_and(|value| value.starts_with("https://experiencia21.tec.mx/"))
+            && self.accepts(h)
     }
     // The mobile course menu fetches tabs lazily after its JS chunk arrives.
     // Limit speculative reads to a plain course landing page.

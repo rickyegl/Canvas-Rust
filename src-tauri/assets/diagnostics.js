@@ -172,6 +172,8 @@ function attachDiagnostics({
     return {
       ...counts,
       tap: tap() == null ? null : ms(tap()),
+      releaseToClick: value("Release → click"),
+      tapFeedback: value("Tap → feedback frame"),
       moduleItem: /^\/courses\/\d+\/modules\/items\/\d+\/?$/.test(route) ||
         /^\/courses\/\d+\/pages\//.test(route) && new URLSearchParams(location.search).has("module_item_id"),
       redirects: nav ? Math.min(65535, ms(nav.redirectCount)) : null,
@@ -309,6 +311,7 @@ function attachDiagnostics({
     headers: "Request headers",
     noSession: "No eligible session",
     browser: "WebView handoffs",
+    graphqlLive: "Live GraphQL after 403",
     cookieResponse: "Live cookie responses",
     pageCookie: "Cookie refresh · pages",
     apiCookie: "Cookie refresh · API",
@@ -356,6 +359,8 @@ function attachDiagnostics({
         row(label, report?.total?.[k] ?? 0);
     } else {
       const s = sample();
+      if (s.tapFeedback != null) row("Tap → feedback frame", fmt(s.tapFeedback));
+      if (s.releaseToClick != null) row("Release → click", fmt(s.releaseToClick));
       if (s.tap != null) {
         row("Tap → navigation", fmt(s.tap));
         if (s.firstByte != null)
@@ -368,6 +373,8 @@ function attachDiagnostics({
         row("Document", doc.source);
         row("Archive scope", doc.scope);
       }
+      if (doc?.moduleCheckMs != null) row("Live module check", fmt(doc.moduleCheckMs));
+      if (s.tap != null && s.loaded != null) row("Tap → load event", fmt(s.tap+s.loaded));
       if (s.moduleItem) row("Module item", doc ? "Yes" : "No archive decision");
       if (s.redirects) row("Browser redirects", s.redirects);
       if (s.prefetched) row("Browser delivery", "Prefetch");
@@ -446,9 +453,10 @@ function attachDiagnostics({
   async function copy(only) {
     await refresh();
     const history = report.history.map((entry) => {
-      const { tap, firstByte, firstContent } = entry.sample;
+      const { tap, firstByte, firstContent, loaded } = entry.sample;
       return {
         ...entry,
+        tapToLoad: tap != null && loaded != null ? tap + loaded : null,
         tapToFirstByte:
           tap != null && firstByte != null ? tap + firstByte : null,
         tapToFirstContent:

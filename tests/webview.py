@@ -12,6 +12,7 @@ with sync_playwright() as p:
     page = b.new_page(viewport={"width": 360, "height": 780}, has_touch=True)
     errors = []
     uploads = []
+    graphql_requests = []
     slow_nav = []
     delay = False
     page.on("pageerror", lambda err: errors.append(str(err)))
@@ -22,6 +23,7 @@ with sync_playwright() as p:
             assert file in ("index.html", "accounts.css", "accounts.js")
             route.fulfill(path=ASSETS / file)
         elif url.endswith("/api/graphql"):
+            graphql_requests.append(route.request.method)
             route.fulfill(json={"data": {"from": "network"}})
         elif url.startswith(BASE + "/api/v1/courses/4/files/99/upload?"):
             outcome = url.split("?")[1]
@@ -52,7 +54,7 @@ with sync_playwright() as p:
         if(cmd==='list_accounts')return {'3':'Test Student'};
         if(cmd==='get_cache_stats')return {hits:3,misses:2,smart:true,uiBytes:8000,apiBytes:30,lastHitUs:280};
         if(cmd==='plugin:event|listen')events[args.event]=args.handler;
-        if(cmd==='graphql_swr_lookup')return window.miss?{ticket:1}:{text:'{"data":{"from":"archive"}}',headers:{'content-type':'application/json'}};
+        if(cmd==='graphql_swr_lookup')return window.denied?null:window.miss?{ticket:1}:{text:'{"data":{"from":"archive"}}',headers:{'content-type':'application/json'}};
       }
     };
     """)
@@ -113,6 +115,7 @@ with sync_playwright() as p:
         req=event["request"]
         module_requests.append((req["method"], req["url"]))
         if req["url"] == gate:
+            time.sleep(0.195)
             cdp.send("Fetch.fulfillRequest",dict(requestId=event["requestId"],responseCode=302,
                 responseHeaders=[dict(name="Location",value=lesson)]))
         else:
@@ -124,14 +127,29 @@ with sync_playwright() as p:
     cdp.on("Fetch.requestPaused",module_redirect)
     cdp.send("Fetch.enable",dict(patterns=[dict(urlPattern="*",resourceType="Document")]))
     page.evaluate("""document.body.insertAdjacentHTML('afterbegin','<a href="/courses/4/modules/items/1892">Read lesson</a>')""")
+    link=page.get_by_text("Read lesson")
+    assert page.locator("link[rel=preconnect]").get_attribute("href")==BASE
+    assert link.evaluate("a=>getComputedStyle(a).touchAction")=="manipulation"
+    point=link.bounding_box()
+    cdp.send("Input.dispatchTouchEvent",dict(type="touchStart",touchPoints=[
+        dict(x=point["x"]+4,y=point["y"]+4)]))
+    assert link.evaluate("a=>a.hasAttribute('data-ci-opening')")
+    cdp.send("Input.dispatchTouchEvent",dict(type="touchCancel",touchPoints=[]))
+    assert not link.evaluate("a=>a.hasAttribute('data-ci-opening')")
+    assert not module_requests
     with page.expect_navigation():
-        page.get_by_text("Read lesson").tap()
+        link.tap()
     assert page.url.endswith("/pages/lesson?module_item_id=1892") and module_requests==[("GET",gate),("GET",lesson)],module_requests
     cdp.detach()
     page.route("**/*",handle)
     page.wait_for_function("!!events['swr:status']")
     page.evaluate("testShadow.getElementById('pill').click()")
     page.wait_for_function("testShadow.querySelector('output').textContent.includes('Tap → navigation')")
+    from re import search
+    text=page.evaluate("testShadow.querySelector('output').textContent")
+    frame=search(r"Tap → feedback frame\s+·\s+(\d+)", text)
+    assert frame and int(frame.group(1)) < 195 and "Release → click" in text, text
+    print("Module feedback frame",frame.group(1),"ms during 195 ms delayed redirect")
     for event, expected in [("refresh-failed","Saved copy"),("archive-error","save update"),
                             ("session_stale","sign-in"),("synced","Synced")]:
         label=page.evaluate("""status=>{
@@ -211,7 +229,12 @@ with sync_playwright() as p:
     assert query("mutation M { x }") == "network"
     assert query("subscription S { x }") == "network"
     assert page.evaluate("calls.filter(c=>c==='graphql_swr_lookup').length") == 1
-    page.evaluate("window.miss=true")
+    page.evaluate("window.denied=true")
+    before=len(graphql_requests)
+    assert query("query A { me { name } }") == "network"
+    assert graphql_requests[before:]==["POST"]
+    assert not page.evaluate("calls.includes('graphql_cache_store')")
+    page.evaluate("window.denied=false;window.miss=true")
     assert query("{ me { id } }") == "network"
     page.wait_for_function("calls.includes('graphql_cache_store')")
     page.focus("#answer")

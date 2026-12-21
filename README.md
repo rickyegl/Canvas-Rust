@@ -70,6 +70,14 @@ Canvas handles the initial module item GET live, including access checks. Androi
 
 To check, open the same reading twice from Modules. On the second visit open **DevTools → Performance** and check **Module item**, **Document** and **Tap → first content**. The time before the new navigation can include the module check. **Cache → Last refresh issue** reports the most recent background error observed during a page, using only a tier, reason and optional HTTP status. Background work can finish on a later page. A 401, session deletion or recognized login redirect prompts a sign-in check. Other errors leave the saved copy in place without asking you to log in.
 
+### Timing a module tap
+
+Course and module pages hint that the browser can prepare its connection to the Canvas origin. No module URL is prefetched. On Android the live module item request goes straight to WebView without a duplicate cookie read or a cache lookup. The redirected reading page still requires a live session cookie. Pressing highlights the link. Scrolling or cancelling a touch does not open the lesson.
+
+In DevTools → Performance, **Tap → feedback frame** is the first animation frame callback after release with the progress indicator active. **Release → click** includes input dispatch. **Live module check** measures the interval from handing the item to Android until the matching redirect returns. It is part of the tap-to-navigation time, so do not add it again. **Tap → first content** and **Tap → load event** include time before the final navigation. An unavailable measurement is omitted. Diagnostics retain only categories and durations.
+
+If a native GraphQL refresh returns HTTP 403, subsequent calls for the same scoped operation and variables use Canvas’s original WebView request directly until the archive generation changes or the app restarts. The failed request is never replayed. The saved copy stays intact, and the live call can take longer. **Live GraphQL after 403** counts these handoffs.
+
 ## Archive behavior
 
 - Dashboard, Calendar, Courses and eligible course HTML have no time limit or asset eviction budget. Visiting a page stores it locally. Reopening a page reads SQLite immediately and refreshes the body and security headers together in the background for next time. This uses a single WebView. A page must still render and may require additional data.

@@ -2,7 +2,7 @@
 use crate::{Engine, Route, Tier};
 use jni::{
     objects::{JObject, JString},
-    sys::{jboolean, jbyteArray},
+    sys::{jboolean, jbyteArray, jint},
     JNIEnv,
 };
 use std::sync::{Arc, OnceLock};
@@ -12,7 +12,13 @@ static BACKEND: OnceLock<(Arc<Engine>, Handle)> = OnceLock::new();
 pub fn install(engine: Arc<Engine>, handle: Handle) {
     let _ = BACKEND.set((engine, handle));
 }
-fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8>> {
+fn intercept(
+    raw: &str,
+    cookie: String,
+    json: &str,
+    main: bool,
+    module_check: jint,
+) -> Option<Vec<u8>> {
     let (engine, rt) = BACKEND.get()?;
     let Some(route) = Route::classify("GET", raw, None) else {
         engine
@@ -37,6 +43,9 @@ fn intercept(raw: &str, cookie: String, json: &str, main: bool) -> Option<Vec<u8
                 request.route.url.path(),
                 source,
                 request.storage_key().starts_with("user-"),
+                (0..=30_000)
+                    .contains(&module_check)
+                    .then_some(module_check as u32),
             );
         }
     };
@@ -81,12 +90,13 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeIntercept(
     cookie: JString<'_>,
     headers: JString<'_>,
     main: jboolean,
+    module_check: jint,
 ) -> jbyteArray {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let url: String = env.get_string(&url).ok()?.into();
         let cookie: String = env.get_string(&cookie).ok()?.into();
         let headers: String = env.get_string(&headers).ok()?.into();
-        let data = intercept(&url, cookie, &headers, main != 0)?;
+        let data = intercept(&url, cookie, &headers, main != 0, module_check)?;
         Some(env.byte_array_from_slice(&data).ok()?.into_raw())
     }))
     .ok()

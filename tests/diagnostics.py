@@ -131,6 +131,8 @@ with sync_playwright() as p:
     recording = json.loads(a)["recording"]
     assert recording["document"] == {"archive":True, "source":"SQLite", "scope":"Account"}
     assert recording["sample"]["transferBytes"] is not None
+    assert recording["tapToLoad"]==recording["sample"]["tap"]+recording["sample"]["loaded"]
+    assert "tapFeedback" in recording["sample"] and "releaseToClick" in recording["sample"]
     assert {"requestStart","responseEnd","prefetched"} <= recording["sample"].keys()
     data=json.loads(b)
     assert len(data["history"])==2 and data["history"][-1]["sample"]["warnings"]==1

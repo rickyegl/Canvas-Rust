@@ -67,6 +67,13 @@ async fn inner_graphql_swr_lookup(
     }
     let r = prepare(window, &s, gql(&body)?, h).await?;
     let engine = s.engine.clone();
+    if engine.requires_browser(&r) {
+        engine
+            .diagnostics
+            .graphql_live
+            .fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     if let Some(entry) = engine.lookup(&r).ok()? {
         tauri::async_runtime::spawn(async move { engine.revalidate(r).await });
         return Some(

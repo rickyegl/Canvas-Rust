@@ -437,3 +437,62 @@ fn session_rows_before_identity_are_promoted_only_for_the_verified_session() {
         .is_none());
     assert_eq!(e.db.stats().unwrap().saved_pages, 1);
 }
+
+#[tokio::test]
+async fn denied_graphql_defers_only_that_read_to_browser_without_a_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new().route(
+        "/",
+        axum::routing::post(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            StatusCode::FORBIDDEN
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let mut e =
+        Engine::new(Archive::open(dir.path().join("db"), Limits::default()).unwrap()).unwrap();
+    e.client = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    e.mock = Some(format!("http://{addr}/").parse().unwrap());
+    let e = Arc::new(e);
+    let make = |user: &str, course: u64| {
+        let body = serde_json::json!({"query":"query Lesson($id: ID!) {course(id:$id){name}}","variables":{"id":course}});
+        let route = Route::classify(
+            "POST",
+            &format!("{ORIGIN}/api/graphql"),
+            Some(&body.to_string()),
+        )
+        .unwrap();
+        e.prepare(route, format!("canvas_session={user}"), Headers::new())
+            .unwrap()
+    };
+    let r = make("one", 1);
+    let entry = Entry::validate(
+        &r.route,
+        200,
+        Headers::from([("content-type".into(), "application/json".into())]),
+        br#"{"data":{"course":{"name":"old"}}}"#.to_vec(),
+    )
+    .unwrap();
+    e.archive(&r, &entry).unwrap();
+    assert!(!e.requires_browser(&r));
+    e.revalidate(r.clone()).await;
+    assert!(e.requires_browser(&make("one", 1)));
+    assert!(!e.requires_browser(&make("two", 1)));
+    assert!(!e.requires_browser(&make("one", 2)));
+    assert!(!e.requires_browser(&request(&e, "/calendar", "one")));
+    e.revalidate(r.clone()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(e.lookup(&r).unwrap().unwrap().body, entry.body);
+    assert_eq!(e.diagnostics.session_stale.load(Relaxed), 0);
+    e.db.clear_api().unwrap();
+    assert!(!e.requires_browser(&make("one", 1)));
+    task.abort();
+}

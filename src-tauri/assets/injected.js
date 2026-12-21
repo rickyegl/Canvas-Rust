@@ -284,13 +284,43 @@
     if (/^\/calendar\/?$/.test(url.pathname)) return "calendar";
     if (/^\/courses(?:\/\d+(?:\/(?:modules|assignments|grades|pages|files|syllabus)(?:\/[^/]+)?)?)?\/?$/.test(url.pathname)) return "course";
   }
-  let tapOffset, release, navTimer;
+  let tapOffset, release, navTimer, activeLink;
+  // Bring up the same-origin connection before the learner selects an
+  // item. This hint carries no item URL and never issues a Canvas GET.
+  function prepareCourseLinks() {
+    if (!/^\/courses\/\d+(?:\/(?:modules|pages\/[^/]+))?\/?$/.test(location.pathname)) return;
+    if (navigator.onLine && !document.hidden && !navigator.connection?.saveData) {
+      const connection = document.createElement("link");
+      connection.rel = "preconnect";
+      connection.href = location.origin;
+      document.head?.append(connection);
+    }
+    // Suppress the double-tap wait only on module links. Panning and
+    // pinch zoom remain native. Never navigate on touch-down or scroll.
+    const css = document.createElement("style");
+    css.textContent = `
+      a[href*="/modules/items/"],a[href*="?module_item_id="]{touch-action:manipulation}
+      a[data-ci-opening]{background-color:#0b95c226!important;
+        outline:2px solid #0b95c2!important;outline-offset:2px;border-radius:3px}
+    `;
+    document.head?.append(css);
+  }
+  function markLink(link) {
+    if (activeLink && activeLink !== link) activeLink.removeAttribute("data-ci-opening");
+    activeLink = link;
+    link.setAttribute("data-ci-opening", "");
+  }
   try {
     const saved = JSON.parse(sessionStorage.getItem(navKey));
     sessionStorage.removeItem(navKey);
     const elapsed = performance.timeOrigin - saved?.time;
-    if (saved && saved.page === destination(location) && elapsed >= 0 && elapsed < 30000)
+    if (saved && saved.page === destination(location) && elapsed >= 0 && elapsed < 30000) {
       tapOffset = elapsed;
+      if (Number.isFinite(saved.click) && saved.click >= 0)
+        timings.set("Release → click", saved.click);
+      if (Number.isFinite(saved.feedback) && saved.feedback >= 0)
+        timings.set("Tap → feedback frame", saved.feedback);
+    }
   } catch { /* Storage may be disabled. */ }
   function navLink(event) {
     if (!event.isTrusted || event.button !== 0 || event.ctrlKey || event.shiftKey ||
@@ -305,14 +335,30 @@
   function resetProgress() {
     clearTimeout(navTimer);
     progress.hidden = true;
+    activeLink?.removeAttribute("data-ci-opening");
+    activeLink = null;
     release = null;
   }
   window.addEventListener("pagehide", resetProgress);
   window.addEventListener("pointercancel", resetProgress, true);
+  window.addEventListener("pointerdown", (event) => {
+    resetProgress();
+    if (event.isPrimary === false) return;
+    const link = navLink(event);
+    if (!link || destination(link) !== "module") return;
+    markLink(link);
+    navTimer = setTimeout(resetProgress, 750);
+  }, { capture: true, passive: true });
   window.addEventListener("pointerup", (event) => {
     const link = navLink(event);
-    if (!link || event.isPrimary === false) return;
+    if (!link || event.isPrimary === false) { resetProgress(); return; }
     release = { link, time: event.timeStamp };
+    const current = release;
+    requestAnimationFrame(() => {
+      if (current !== release || progress.hidden) return;
+      current.feedback = performance.now() - current.time;
+      if (current.save) current.save();
+    });
     progress.hidden = false;
     clearTimeout(navTimer);
     navTimer = setTimeout(resetProgress, 600);
@@ -320,15 +366,30 @@
   window.addEventListener("click", (event) => {
     const link = navLink(event);
     if (!link) return;
-    const time = release?.link === link ? release.time : event.timeStamp;
+    const current = release?.link === link ? release : null;
+    const time = current?.time ?? event.timeStamp;
+    if (destination(link) === "module") markLink(link);
     progress.hidden = false;
     clearTimeout(navTimer);
     navTimer = setTimeout(resetProgress, 12000);
-    try {
-      sessionStorage.setItem(navKey, JSON.stringify({
-        page: destination(link), time: performance.timeOrigin + time,
-      }));
-    } catch { /* Measurement must not block navigation. */ }
+    const page = destination(link);
+    const click = current ? performance.now() - time : null;
+    function save() {
+      try {
+        sessionStorage.setItem(navKey, JSON.stringify({
+          page, time: performance.timeOrigin + time, click, feedback: current?.feedback,
+        }));
+      } catch { /* Measurement must not block navigation. */ }
+    }
+    if (current) current.save = save;
+    save();
+    // Wait until Canvas has finished dispatching the click.
+    setTimeout(() => {
+      if (event.defaultPrevented && (!current || current === release)) {
+        resetProgress();
+        try { sessionStorage.removeItem(navKey); } catch {}
+      }
+    }, 0);
   }, true);
   // Only observe direct child frames from their parent. Never inject into an
   // external tool or read its content. Load is separate from widget readiness.
@@ -425,6 +486,7 @@
   });
   function mount() {
     document.body.append(host);
+    prepareCourseLinks();
     monitorPage();
     diagnostics.start();
     sync().catch(() => status("Live"));

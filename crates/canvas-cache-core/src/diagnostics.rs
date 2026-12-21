@@ -43,6 +43,8 @@ pub struct Resource {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Sample {
     tap: Option<u32>,
+    release_to_click: Option<u32>,
+    tap_feedback: Option<u32>,
     request_start: Option<u32>,
     redirects: Option<u16>,
     module_item: bool,
@@ -79,6 +81,8 @@ struct Document {
     archive: bool,
     source: &'static str,
     scope: &'static str,
+    #[serde(rename = "moduleCheckMs", skip_serializing_if = "Option::is_none")]
+    module_check_ms: Option<u32>,
 }
 #[derive(Clone, Copy, Serialize)]
 struct Record {
@@ -115,6 +119,7 @@ struct Counts {
     headers: u64,
     no_session: u64,
     browser: u64,
+    graphql_live: u64,
     cookie_response: u64,
     page_cookie: u64,
     api_cookie: u64,
@@ -133,6 +138,7 @@ pub struct Diagnostics {
     pub headers: AtomicU64,
     pub no_session: AtomicU64,
     pub browser: AtomicU64,
+    pub graphql_live: AtomicU64,
     pub cookie_response: AtomicU64,
     pub page_cookie: AtomicU64,
     pub api_cookie: AtomicU64,
@@ -145,7 +151,13 @@ pub struct Diagnostics {
 impl Diagnostics {
     // A main-frame decision precedes document_start. Consume it once and
     // discard it if the page changed (for example a redirect during login).
-    pub fn page_decision(&self, path: &str, source: &'static str, account: bool) {
+    pub fn page_decision(
+        &self,
+        path: &str,
+        source: &'static str,
+        account: bool,
+        module_check_ms: Option<u32>,
+    ) {
         let page = match path.trim_end_matches('/') {
             "" => Page::Dashboard,
             "/calendar" => Page::Calendar,
@@ -159,6 +171,7 @@ impl Diagnostics {
             Document {
                 archive: source == "SQLite",
                 source,
+                module_check_ms,
                 scope: if account { "Account" } else { "Session" },
             },
         ));
@@ -180,6 +193,7 @@ impl Diagnostics {
             headers,
             no_session,
             browser,
+            graphql_live,
             cookie_response,
             page_cookie,
             api_cookie,
@@ -203,6 +217,7 @@ impl Diagnostics {
             &self.headers,
             &self.no_session,
             &self.browser,
+            &self.graphql_live,
             &self.cookie_response,
             &self.page_cookie,
             &self.api_cookie,
@@ -328,21 +343,27 @@ mod tests {
             let report = d.run(Action::Read);
             report["history"].as_array().unwrap().last().unwrap()["document"].clone()
         };
-        d.page_decision("/calendar", "Network", false);
+        d.page_decision("/calendar", "Network", false, None);
         assert_eq!(
             begin(Page::Calendar),
             json!({"archive":false,"source":"Network","scope":"Session"})
         );
         assert!(begin(Page::Calendar).is_null());
-        d.page_decision("/calendar", "Network", false);
+        d.page_decision("/calendar", "Network", false, None);
         assert!(begin(Page::Dashboard).is_null());
         assert!(begin(Page::Calendar).is_null());
-        d.page_decision("/", "SQLite", true);
+        d.page_decision("/", "SQLite", true, None);
         assert_eq!(
             begin(Page::Dashboard),
             json!({"archive":true,"source":"SQLite","scope":"Account"})
         );
-        d.page_decision("/", "SQLite", false);
+        d.page_decision("/courses/9/pages/private", "SQLite", true, Some(185));
+        assert_eq!(
+            begin(Page::Course),
+            json!({"archive":true,"source":"SQLite","scope":"Account","moduleCheckMs":185})
+        );
+        assert!(begin(Page::Course).is_null());
+        d.page_decision("/", "SQLite", false, None);
         d.reset();
         assert!(begin(Page::Dashboard).is_null());
     }

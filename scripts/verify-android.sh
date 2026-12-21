@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 classes=$(find src-tauri/gen/android/app/build -path '*/mx/canvasinstant/app/CanvasClient.class' -print -quit)
 test -n "$classes"
-javap -p -s "$classes" | grep -A1 'nativeIntercept(' | grep -F '(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)[B'
+javap -p -s "$classes" | grep -A1 'nativeIntercept(' | grep -F '(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)[B'
 javap -p -s "$classes" | grep -A1 "nativeWarmMenu(" | grep -F "(Ljava/lang/String;Ljava/lang/String;)V"
 javap -p -s "$classes" | grep -A1 "nativeModulePage(" | grep -F "(Ljava/lang/String;Ljava/lang/String;)Z"
 javap -p -s "$classes" | grep -A1 "nativeLogout(" | grep -F "()V"

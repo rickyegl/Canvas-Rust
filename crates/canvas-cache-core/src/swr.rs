@@ -118,6 +118,9 @@ pub struct Engine {
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub(crate) client: Client,
     running: Mutex<HashSet<String>>,
+    // A denied GraphQL refresh is never retried. Future user-initiated
+    // reads of this operation use Canvas's original WebView request.
+    forbidden_graphql: Mutex<HashSet<(u64, String)>>,
     cold: Mutex<HashMap<(u64, String, String), Miss>>,
     asset_writes: Arc<Semaphore>,
     events: broadcast::Sender<Event>,
@@ -157,6 +160,7 @@ impl Engine {
             diagnostics: Default::default(),
             client,
             running: Mutex::default(),
+            forbidden_graphql: Mutex::default(),
             cold: Mutex::default(),
             asset_writes: Arc::new(Semaphore::new(4)),
             events: broadcast::channel(128).0,
@@ -223,6 +227,11 @@ impl Engine {
         if r.epoch != self.db.generation() {
             return;
         }
+        if r.route.tier == Tier::ApiGraphql && http == Some(403) {
+            let mut denied = self.forbidden_graphql.lock();
+            denied.retain(|(epoch, _)| *epoch == self.db.generation());
+            denied.insert((r.epoch, r.key.clone()));
+        }
         self.diagnostics.issue(RefreshIssue {
             tier: r.route.tier,
             reason,
@@ -235,6 +244,13 @@ impl Engine {
             _ => "refresh-failed",
         };
         self.notify(r, status);
+    }
+    pub fn requires_browser(&self, r: &Request) -> bool {
+        r.route.tier == Tier::ApiGraphql
+            && self
+                .forbidden_graphql
+                .lock()
+                .contains(&(r.epoch, r.key.clone()))
     }
     pub fn lookup(&self, r: &Request) -> Result<Option<Entry>> {
         ensure!(self.db.generation() == r.epoch, "invalidated");
@@ -438,7 +454,10 @@ impl Engine {
         Ok(live)
     }
     pub async fn revalidate(self: &Arc<Self>, r: Request) {
-        if r.route.tier == Tier::UiAsset || r.epoch != self.db.generation() {
+        if r.route.tier == Tier::UiAsset
+            || r.epoch != self.db.generation()
+            || self.requires_browser(&r)
+        {
             return;
         }
         if !self.running.lock().insert(r.key.clone()) {

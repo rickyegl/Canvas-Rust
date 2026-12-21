@@ -113,7 +113,9 @@ pub struct Event {
     pub tier: Tier,
     pub status: &'static str,
 }
+mod readings;
 pub struct Engine {
+    readings: Mutex<Option<readings::Index>>,
     pub db: Archive,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub(crate) client: Client,
@@ -158,6 +160,7 @@ impl Engine {
         Ok(Self {
             db,
             diagnostics: Default::default(),
+            readings: Mutex::default(),
             client,
             running: Mutex::default(),
             forbidden_graphql: Mutex::default(),
@@ -205,6 +208,7 @@ impl Engine {
                 d.offline.fetch_add(1, Relaxed);
             }
             "session_stale" => {
+                *self.readings.lock() = None;
                 d.session_stale.fetch_add(1, Relaxed);
             }
             "refresh-failed" => {

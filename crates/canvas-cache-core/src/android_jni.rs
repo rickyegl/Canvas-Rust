@@ -2,7 +2,7 @@
 use crate::{Engine, Route, Tier};
 use jni::{
     objects::{JObject, JString},
-    sys::{jboolean, jbyteArray, jint},
+    sys::{jboolean, jbyteArray, jint, jstring},
     JNIEnv,
 };
 use std::sync::{Arc, OnceLock};
@@ -43,9 +43,7 @@ fn intercept(
                 request.route.url.path(),
                 source,
                 request.storage_key().starts_with("user-"),
-                (0..=30_000)
-                    .contains(&module_check)
-                    .then_some(module_check as u32),
+                Some(module_check),
             );
         }
     };
@@ -166,4 +164,43 @@ pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeModulePage(
     .ok()
     .flatten()
     .unwrap_or(false) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativePrepareReadings(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    page: JString<'_>,
+    cookie: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<()> {
+        let (engine, rt) = BACKEND.get()?;
+        let page: String = env.get_string(&page).ok()?.into();
+        let cookie: String = env.get_string(&cookie).ok()?.into();
+        rt.spawn(async move {
+            engine.prepare_readings(&page, cookie).await;
+        });
+        Some(())
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_mx_canvasinstant_app_CanvasClient_nativeReadingTarget(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    page: JString<'_>,
+    gate: JString<'_>,
+    cookie: JString<'_>,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<jstring> {
+        let (engine, _) = BACKEND.get()?;
+        let page: String = env.get_string(&page).ok()?.into();
+        let gate: String = env.get_string(&gate).ok()?.into();
+        let cookie: String = env.get_string(&cookie).ok()?.into();
+        let target = engine.reading_target(&page, &gate, &cookie)?;
+        Some(env.new_string(target).ok()?.into_raw())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
 }

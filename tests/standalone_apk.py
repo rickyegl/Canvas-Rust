@@ -15,4 +15,7 @@ with ZipFile(Path(sys.argv[1])) as package:
     for name in (b"index.html", b"accounts.js", b"accounts.css"):
         if name not in native:
             raise SystemExit(f"FAIL: missing account page asset {name.decode()}")
+    for method in (b"nativeModulePage", b"nativePrepareReadings", b"nativeReadingTarget"):
+        if b"Java_mx_canvasinstant_app_CanvasClient_" + method + b"\x00" not in native:
+            raise SystemExit(f"FAIL: missing Android module navigation export {method.decode()}")
     print("PASS: bundled account asset paths present, no Tauri mobile dev proxy")

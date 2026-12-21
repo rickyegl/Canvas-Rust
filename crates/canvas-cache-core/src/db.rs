@@ -154,6 +154,17 @@ impl Archive {
     pub fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
+    // Called during a gesture. Contention must leave the original link alone.
+    pub(crate) fn has_reading(&self, key: &str) -> bool {
+        self.reader.try_lock().is_some_and(|db| {
+            db.query_row(
+                "SELECT 1 FROM entries WHERE cache_key=?1 AND tier='ui_html' AND status=200",
+                [key],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+    }
     pub fn get(&self, key: &str) -> Result<Option<Entry>> {
         let start = std::time::Instant::now();
         let cached = self.buffers.lock().items.get(key).cloned();

@@ -133,10 +133,13 @@ class CanvasInterceptPlugin(private val owner: Activity) : Plugin(owner) {
 class CanvasClient(private val original: WebViewClient) : WebViewClient() {
     private external fun nativeIntercept(url: String, cookie: String, headers: String, main: Boolean, moduleCheckMs: Int): ByteArray?
     private external fun nativeModulePage(source: String, target: String): Boolean
+    private external fun nativePrepareReadings(page: String, cookie: String)
+    private external fun nativeReadingTarget(page: String, gate: String, cookie: String): String?
     private external fun nativeLogout()
     private external fun nativeWarmMenu(page: String, cookie: String)
     private val origin = "https://experiencia21.tec.mx"
     private val courseHome = Regex("^https://experiencia21\\.tec\\.mx/courses/([0-9]+)/?$")
+    private val readingContext = Regex("/courses/([0-9]+)(?:/modules|/pages/[^/]+)?/?")
     private val sessionLock = Any()
     @Volatile private var epoch = 0L
     // Only the next redirect of an observed top-level module GET is eligible.
@@ -225,6 +228,15 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
                     }
                 }
             }
+            // Use cookies scoped to the API, after applying any foreground rotation.
+            // Only the metadata request runs in the background. No lesson prefetch.
+            if (local && request.isForMainFrame && ordinaryRead(request)) {
+                readingContext.matchEntire(request.url.encodedPath.orEmpty())?.let {
+                    val api = "$origin/api/v1/courses/${it.groupValues[1]}/modules"
+                    val jar = CookieManager.getInstance().getCookie(api)
+                    if (!jar.isNullOrEmpty() && started == epoch) nativePrepareReadings(url, jar)
+                }
+            }
             WebResourceResponse(mime, charset, 200, "OK", headers,
                 ByteArrayInputStream(data, 4 + n, data.size - 4 - n))
         } catch (_: Exception) { null }
@@ -239,6 +251,23 @@ class CanvasClient(private val original: WebViewClient) : WebViewClient() {
         val ticket = navigation.incrementAndGet()
         val gate = moduleGate.getAndSet(null)
         if (original.shouldOverrideUrlLoading(v, r)) return true
+        // Only an actual top-frame user gesture can take the shortcut.
+        // The original WebView client retains first refusal on every link.
+        if (canvasPage && !r.isRedirect && r.hasGesture() && ordinaryRead(r) &&
+            moduleItem.matches(r.url.encodedPath.orEmpty()) && r.url.toString().startsWith("$origin/")) {
+            val page = v.url ?: return false
+            val generation = epoch
+            val link = r.url.toString()
+            val cookie = CookieManager.getInstance().getCookie(link) ?: return false
+            val target = nativeReadingTarget(page, link, cookie) ?: return false
+            return v.post {
+                if (ticket == navigation.get() && generation == epoch && v.isAttachedToWindow && v.url == page) {
+                    // -2 distinguishes a prepared link from a timed redirect or ordinary GET.
+                    arrival.set(Arrival(target, generation, -2))
+                    v.loadUrl(target)
+                }
+            }
+        }
         if (gate == null || !r.isRedirect || !ordinaryRead(r) || gate.generation != epoch) return false
         val elapsed = android.os.SystemClock.elapsedRealtime() - gate.at
         if (elapsed !in 0L..30000L) return false

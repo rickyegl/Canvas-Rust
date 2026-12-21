@@ -66,13 +66,19 @@ Open the floating pill, tap **Record Next Navigation**, then open **Calendario**
 
 ## Opening a lesson from Modules on Android
 
-Canvas handles the initial module item GET live, including access checks. Android only intercepts the first request of an HTTP redirect chain. When Canvas redirects the top frame to a reading page in the same course with the same numeric `module_item_id`, the client starts that page as a separate navigation so the normal archive policy can run. The first eligible visit saves the lesson. Later visits can read it from SQLite after the live module check. Quiz, file, external tool and assignment redirects continue in WebView. No module gate response or guessed destination is reused.
+The first time you use a module link, Canvas checks the item and can record a required view. When it redirects to a reading in the same course with the matching numeric `module_item_id`, Android starts that page as a separate GET so the normal SQLite archive can handle it. The direct Bienvenida button may open the bare page, which has a different navigation context.
 
-To check, open the same reading twice from Modules. On the second visit open **DevTools → Performance** and check **Module item**, **Document** and **Tap → first content**. The time before the new navigation can include the module check. **Cache → Last refresh issue** reports the most recent background error observed during a page, using only a tier, reason and optional HTTP status. Background work can finish on a later page. A 401, session deletion or recognized login redirect prompts a sign-in check. Other errors leave the saved copy in place without asking you to log in.
+While a course, Modules list or reading is open, Android requests the first 100 visible modules with item and lock details from Canvas. It never opens the module links ahead of a tap. For two minutes, a user tap on a matching link can open the exact archived reading directly, including its module context. The permission snapshot is limited to the verified account, session, course and archive generation. Lesson HTML stays in the persistent archive. A change in access during that interval may take until the next check to be reflected.
+
+Missing or expired metadata, a new lesson, incomplete requirements, locks, quizzes, files, assignments and external tools leave navigation with Canvas. The live route also covers any modules or items omitted by the API.
+
+To test, open a reading from Modules, tap Next, then Previous and Next again. In **DevTools → Performance**, **Module route → Verified reading** and `document.modulePrepared` in copied logs mean the redirect was avoided. **Live module check** measures a normal Canvas redirect. Compare **Tap → first content** on successive visits.
+
+**Cache → Last refresh issue** reports the most recent background error observed during a page, using only a tier, reason and optional HTTP status. Background work can finish on a later page. A 401, session deletion or recognized login redirect prompts a sign-in check. Other errors leave the saved copy in place without asking you to log in.
 
 ### Timing a module tap
 
-Course and module pages hint that the browser can prepare its connection to the Canvas origin. No module URL is prefetched. On Android the live module item request goes straight to WebView without a duplicate cookie read or a cache lookup. The redirected reading page still requires a live session cookie. Pressing highlights the link. Scrolling or cancelling a touch does not open the lesson.
+Course and module pages hint that the browser can prepare its connection to the Canvas origin. No module URL is prefetched. When a live check is needed, WebView sends the module item request once. The redirected reading page still requires a live session cookie. Pressing highlights the link. Scrolling or cancelling a touch does not open the lesson.
 
 In DevTools → Performance, **Tap → feedback frame** is the first animation frame callback after release with the progress indicator active. **Release → click** includes input dispatch. **Live module check** measures the interval from handing the item to Android until the matching redirect returns. It is part of the tap-to-navigation time, so do not add it again. **Tap → first content** and **Tap → load event** include time before the final navigation. An unavailable measurement is omitted. Diagnostics retain only categories and durations.
 

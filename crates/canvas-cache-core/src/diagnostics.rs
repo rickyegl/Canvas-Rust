@@ -83,6 +83,8 @@ struct Document {
     scope: &'static str,
     #[serde(rename = "moduleCheckMs", skip_serializing_if = "Option::is_none")]
     module_check_ms: Option<u32>,
+    #[serde(rename = "modulePrepared", skip_serializing_if = "Option::is_none")]
+    module_prepared: Option<bool>,
 }
 #[derive(Clone, Copy, Serialize)]
 struct Record {
@@ -156,7 +158,7 @@ impl Diagnostics {
         path: &str,
         source: &'static str,
         account: bool,
-        module_check_ms: Option<u32>,
+        module_check: Option<i32>,
     ) {
         let page = match path.trim_end_matches('/') {
             "" => Page::Dashboard,
@@ -171,7 +173,10 @@ impl Diagnostics {
             Document {
                 archive: source == "SQLite",
                 source,
-                module_check_ms,
+                module_check_ms: module_check
+                    .filter(|ms| (0..=30_000).contains(ms))
+                    .map(|ms| ms as u32),
+                module_prepared: (module_check == Some(-2)).then_some(true),
                 scope: if account { "Account" } else { "Session" },
             },
         ));
@@ -363,6 +368,11 @@ mod tests {
             json!({"archive":true,"source":"SQLite","scope":"Account","moduleCheckMs":185})
         );
         assert!(begin(Page::Course).is_null());
+        d.page_decision("/courses/9/pages/private", "SQLite", true, Some(-2));
+        assert_eq!(
+            begin(Page::Course),
+            json!({"archive":true,"source":"SQLite","scope":"Account","modulePrepared":true})
+        );
         d.page_decision("/", "SQLite", false, None);
         d.reset();
         assert!(begin(Page::Dashboard).is_null());

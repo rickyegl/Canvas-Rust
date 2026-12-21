@@ -11,6 +11,7 @@ function attachDiagnostics({
   pageTimes,
   frameLoads,
   tap,
+  moduleLookup,
   close,
   sync,
 }) {
@@ -172,6 +173,7 @@ function attachDiagnostics({
     return {
       ...counts,
       tap: tap() == null ? null : ms(tap()),
+      moduleLookup: moduleLookup(),
       releaseToClick: value("Release → click"),
       tapFeedback: value("Tap → feedback frame"),
       moduleItem: /^\/courses\/\d+\/modules\/items\/\d+\/?$/.test(route) ||
@@ -373,7 +375,9 @@ function attachDiagnostics({
         row("Document", doc.source);
         row("Archive scope", doc.scope);
       }
-      if (doc?.modulePrepared) row("Module route", "Verified reading");
+      if (doc?.modulePrepared || (s.moduleLookup === "Prepared" && doc?.moduleCheckMs == null))
+        row("Module route", "Verified reading");
+      else if (s.moduleLookup) row("Module lookup", s.moduleLookup);
       if (doc?.moduleCheckMs != null) row("Live module check", fmt(doc.moduleCheckMs));
       if (s.tap != null && s.loaded != null) row("Tap → load event", fmt(s.tap+s.loaded));
       if (s.moduleItem) row("Module item", doc ? "Yes" : "No archive decision");

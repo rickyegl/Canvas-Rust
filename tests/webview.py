@@ -51,6 +51,10 @@ with sync_playwright() as p:
       transformCallback:fn=>fn,
       invoke:async (cmd,args)=>{
         calls.push(cmd);
+        if(cmd==='resolve_reading'){
+          if(!window.preparedReading)throw 'Requirement';
+          return window.preparedReading;
+        }
         if(cmd==='list_accounts')return {'3':'Test Student'};
         if(cmd==='get_cache_stats')return {hits:3,misses:2,smart:true,uiBytes:8000,apiBytes:30,lastHitUs:280};
         if(cmd==='plugin:event|listen')events[args.event]=args.handler;
@@ -157,6 +161,40 @@ with sync_playwright() as p:
             return testShadow.getElementById('pill').textContent
         }""", event)
         assert expected in label and ("sign-in" in label)==(event=="session_stale"),label
+    def check_module_lookup(label):
+        page.evaluate_handle("testShadow.getElementById('devtools')").as_element().tap()
+        page.wait_for_function("s=>testShadow.getElementById('tools-body').textContent.includes(s)",arg=label,timeout=2000)
+        page.evaluate_handle("testShadow.getElementById('tools-back')").as_element().tap()
+    check_module_lookup("Requirement")
+    # A prepared tap must take one direct GET, even on WebViews that
+    # omit the native gesture flag. Let Canvas cancel a click first.
+    page.evaluate("testShadow.getElementById('pill').click()")
+    page.unroute("**/*", handle)
+    cdp=page.context.new_cdp_session(page)
+    cdp.on("Fetch.requestPaused",module_redirect)
+    cdp.send("Fetch.enable",dict(patterns=[dict(urlPattern="*",resourceType="Document")]))
+    next_page=BASE+"/courses/4/pages/next?module_item_id=1893"
+    page.evaluate("""target => {
+      window.preparedReading = target;
+      document.body.insertAdjacentHTML('afterbegin',
+        '<a href="/courses/4/modules/items/1893">Next lesson</a>');
+    }""",next_page)
+    link=page.get_by_text("Next lesson")
+    link.evaluate("a=>a.addEventListener('click',e=>e.preventDefault(),{once:true})")
+    link.tap()
+    page.wait_for_timeout(60)
+    assert page.evaluate("calls.includes('resolve_reading')")
+    assert link.get_attribute("href")=="/courses/4/modules/items/1893"
+    assert len(module_requests)==2
+    module_requests.clear()
+    with page.expect_navigation():
+        link.tap()
+    assert module_requests==[("GET",next_page)],module_requests
+    page.evaluate("testShadow.getElementById('pill').click()")
+    check_module_lookup("Verified reading")
+    print("Prepared module tap sent only the page GET. Cancelled tap sent nothing.")
+    cdp.detach()
+    page.route("**/*",handle)
     page.goto(BASE+"/calendar")
     page.evaluate("""document.getElementById("calendar-list-holder").innerHTML='<ul><li>Test</li></ul>'""")
     page.evaluate("testShadow.getElementById('pill').click()")

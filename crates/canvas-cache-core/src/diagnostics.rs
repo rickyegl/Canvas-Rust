@@ -39,6 +39,33 @@ pub struct Resource {
     status: u16,
     start: u32,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ModuleLookup {
+    Ready,
+    Prepared,
+    Pending,
+    Unavailable,
+    NoIndex,
+    Expired,
+    SessionChanged,
+    Context,
+    MetadataPending,
+    MetadataDenied,
+    MetadataFailed,
+    InvalidMetadata,
+    ItemMissing,
+    Ambiguous,
+    ModuleState,
+    IncompleteModule,
+    MissingDetails,
+    Restricted,
+    Requirement,
+    NotReading,
+    LinkMismatch,
+    PageMismatch,
+    Busy,
+    NotArchived,
+}
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Sample {
@@ -48,6 +75,8 @@ pub struct Sample {
     request_start: Option<u32>,
     redirects: Option<u16>,
     module_item: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    module_lookup: Option<ModuleLookup>,
     first_byte: Option<u32>,
     response_end: Option<u32>,
     transfer_bytes: Option<u32>,

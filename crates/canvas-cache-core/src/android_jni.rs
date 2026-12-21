@@ -39,6 +39,9 @@ fn intercept(
     let document = main && request.route.tier() == Tier::UiHtml;
     let report = |source| {
         if document {
+            if (0..=30_000).contains(&module_check) {
+                engine.after_module_visit(&request);
+            }
             engine.diagnostics.page_decision(
                 request.route.url.path(),
                 source,

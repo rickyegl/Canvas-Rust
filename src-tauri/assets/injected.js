@@ -271,7 +271,7 @@
   // A database hit describes a single resource, not the screen. Measure the
   // document and the two mobile UI milestones independently, without URLs.
   const timings = new Map();
-  // Observe links without intercepting navigation or replaying a click. Only
+  // Track link timing without replaying a click. Only
   // keep the destination category and timestamp across the document boundary.
   const navKey = "ci:nav-start";
   function destination(url) {
@@ -284,7 +284,36 @@
     if (/^\/calendar\/?$/.test(url.pathname)) return "calendar";
     if (/^\/courses(?:\/\d+(?:\/(?:modules|assignments|grades|pages|files|syllabus)(?:\/[^/]+)?)?)?\/?$/.test(url.pathname)) return "course";
   }
-  let tapOffset, release, navTimer, activeLink;
+  let tapOffset, release, navTimer, activeLink, pressed, moduleLookup;
+  // Only these categories can enter sessionStorage and the diagnostic report.
+  const lookupStates = new Set([
+    "Prepared", "Ready", "Pending", "Unavailable", "NoIndex", "Expired", "SessionChanged",
+    "Context", "MetadataPending", "MetadataDenied", "MetadataFailed", "InvalidMetadata",
+    "ItemMissing", "Ambiguous", "ModuleState", "IncompleteModule", "MissingDetails",
+    "Restricted", "Requirement", "NotReading", "LinkMismatch", "PageMismatch", "Busy", "NotArchived",
+  ]);
+  function preparePress(link, event) {
+    const match = /^\/courses\/(\d+)\/modules\/items\/(\d+)\/?$/.exec(link.pathname);
+    if (!match || link.hash || link.search || dirty ||
+        !/^\/courses\/\d+(?:\/(?:modules|pages\/[^/]+))?\/?$/.test(location.pathname) ||
+        location.pathname.split("/")[2] !== match[1]) return;
+    const press = pressed = {
+      link, gate: link.href, source: location.href, pointer: event.pointerId,
+      start: performance.now(), status: "Pending",
+    };
+    // Resolve while the finger is down. Never wait for IPC in the click handler.
+    invoke("resolve_reading", {gate: press.gate}).then((target) => {
+      if (pressed !== press) return;
+      const url = new URL(target);
+      if (destination(url) !== "module" || url.hash ||
+          !url.pathname.startsWith("/courses/" + match[1] + "/pages/") ||
+          url.search !== "?module_item_id=" + match[2]) throw Error();
+      press.target = url.href;
+      press.status = "Ready";
+    }).catch((error) => {
+      press.status = lookupStates.has(error) ? error : "Unavailable";
+    });
+  }
   // Bring up the same-origin connection before the learner selects an
   // item. This hint carries no item URL and never issues a Canvas GET.
   function prepareCourseLinks() {
@@ -316,6 +345,7 @@
     const elapsed = performance.timeOrigin - saved?.time;
     if (saved && saved.page === destination(location) && elapsed >= 0 && elapsed < 30000) {
       tapOffset = elapsed;
+      if (saved.page === "module" && lookupStates.has(saved.lookup)) moduleLookup = saved.lookup;
       if (Number.isFinite(saved.click) && saved.click >= 0)
         timings.set("Release → click", saved.click);
       if (Number.isFinite(saved.feedback) && saved.feedback >= 0)
@@ -333,6 +363,7 @@
     return link;
   }
   function resetProgress() {
+    pressed = null;
     clearTimeout(navTimer);
     progress.hidden = true;
     activeLink?.removeAttribute("data-ci-opening");
@@ -347,11 +378,13 @@
     const link = navLink(event);
     if (!link || destination(link) !== "module") return;
     markLink(link);
+    preparePress(link, event);
     navTimer = setTimeout(resetProgress, 750);
   }, { capture: true, passive: true });
   window.addEventListener("pointerup", (event) => {
     const link = navLink(event);
     if (!link || event.isPrimary === false) { resetProgress(); return; }
+    if (pressed?.link !== link || pressed.pointer !== event.pointerId) pressed = null;
     release = { link, time: event.timeStamp };
     const current = release;
     requestAnimationFrame(() => {
@@ -373,16 +406,36 @@
     clearTimeout(navTimer);
     navTimer = setTimeout(resetProgress, 12000);
     const page = destination(link);
+    const press = current && pressed?.link === link && pressed.gate === link.href &&
+      pressed.source === location.href && performance.now() - pressed.start < 750 ? pressed : null;
+    pressed = null;
     const click = current ? performance.now() - time : null;
     function save() {
       try {
         sessionStorage.setItem(navKey, JSON.stringify({
-          page, time: performance.timeOrigin + time, click, feedback: current?.feedback,
+          page, time: performance.timeOrigin + time, click, feedback: current?.feedback, lookup: press?.status,
         }));
       } catch { /* Measurement must not block navigation. */ }
     }
     if (current) current.save = save;
     save();
+    // Preserve Canvas click handlers and default cancellation. Only change
+    // this anchor for the browser's default action after a trusted release.
+    if (press?.target && !dirty) {
+      const switchReading = (clickEvent) => {
+        if (clickEvent !== event || dirty || navLink(event) !== link ||
+            link.href !== press.gate || location.href !== press.source) return;
+        const old = link.getAttribute("href");
+        link.href = press.target;
+        press.status = "Prepared";
+        save();
+        setTimeout(() => {
+          if (link.href === press.target) link.setAttribute("href", old);
+        }, 0);
+      };
+      window.addEventListener("click", switchReading, {once:true});
+      setTimeout(() => window.removeEventListener("click", switchReading), 0);
+    }
     // Wait until Canvas has finished dispatching the click.
     setTimeout(() => {
       if (event.defaultPrevented && (!current || current === release)) {
@@ -482,7 +535,7 @@
   }
   const diagnostics = attachDiagnostics({
     root, panel, stats, pill, invoke, el, timings, pageTimes, frameLoads,
-    tap: () => tapOffset, close, sync,
+    tap: () => tapOffset, moduleLookup: () => moduleLookup, close, sync,
   });
   function mount() {
     document.body.append(host);

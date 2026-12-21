@@ -3,7 +3,8 @@ mod accounts;
 mod platform;
 
 use canvas_cache_core::{
-    db::Stats, diff::Entry, swr::Request, Archive, Engine, Headers, Limits, Route, Tier, ORIGIN,
+    db::Stats, diagnostics::ModuleLookup, diff::Entry, swr::Request, Archive, Engine, Headers,
+    Limits, Route, Tier, ORIGIN,
 };
 use serde_json::{json, Value};
 use std::{
@@ -43,6 +44,27 @@ fn gql(body: &str) -> Option<Route> {
         Some(body),
     )
 }
+// Look up an already archived target during a press. No speculative navigation,
+// caller-selected cookie destination or trust in DOM-supplied course metadata.
+#[tauri::command]
+async fn resolve_reading(
+    window: WebviewWindow,
+    s: State<'_, Shared>,
+    gate: String,
+) -> Result<String, ModuleLookup> {
+    if !cfg!(target_os = "android") || gate.len() > 180 {
+        return Err(ModuleLookup::Context);
+    }
+    let page = window.url().map_err(|_| ModuleLookup::Context)?;
+    let route = Route::classify("GET", page.as_str(), None)
+        .filter(|r| r.tier() == Tier::UiHtml && r.local() && r.course().is_some())
+        .ok_or(ModuleLookup::Context)?;
+    let request = prepare(window, &s, route, Headers::new())
+        .await
+        .ok_or(ModuleLookup::SessionChanged)?;
+    s.engine.reading_for_request(&request, &gate)
+}
+
 #[tauri::command]
 async fn graphql_swr_lookup(
     window: WebviewWindow,
@@ -253,6 +275,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             diagnostics,
+            resolve_reading,
             graphql_swr_lookup,
             graphql_cache_store,
             get_cache_stats,

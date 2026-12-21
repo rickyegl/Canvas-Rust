@@ -14,6 +14,7 @@ fn main() {
         Ok("windows" | "android")
     ) {
         let manifest = tauri_build::AppManifest::new().commands(&[
+            "resolve_reading",
             "graphql_swr_lookup",
             "graphql_cache_store",
             "get_cache_stats",

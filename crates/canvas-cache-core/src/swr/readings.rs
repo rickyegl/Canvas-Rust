@@ -1,17 +1,19 @@
-//! Resolve repeat reading links from live Canvas module metadata. No module
-//! item is opened by the warmup, even if it has a must_view requirement.
+//! A malformed item must not disable navigation in unrelated modules.
+//! Store only approved URLs and bounded reasons for declining other items.
 use super::*;
-use crate::policy::module_page_redirect;
+use crate::{diagnostics::ModuleLookup as Reason, policy::module_page_redirect};
 use serde_json::Value;
 use std::time::Instant;
 
+type Decision = Result<String, Reason>;
+type Links = HashMap<String, Decision>;
 pub(super) struct Index {
     epoch: u64,
     session: String,
     account: String,
     course: String,
     started: Instant,
-    links: HashMap<String, String>,
+    links: Result<Links, Reason>,
 }
 
 impl Index {
@@ -22,6 +24,16 @@ impl Index {
             && self.course == course
             && self.started.elapsed() < Duration::from_secs(120)
     }
+}
+
+fn number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        let s = v.as_str()?;
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    })
 }
 
 // Restrict both the source of a gesture and the warmup to course navigation.
@@ -42,65 +54,84 @@ fn context(page: &Route) -> Option<&str> {
     (page.tier == Tier::UiHtml && valid).then_some(course)
 }
 
-fn reading(course: &str, module: u64, item: &Value) -> Option<(String, String)> {
+fn reading(course: &str, m: &Value, item: &Value, id: u64, count: usize, gate: &str) -> Decision {
+    if item["type"] != "Page" {
+        return Err(Reason::NotReading);
+    }
     let details = &item["content_details"];
-    if item["type"] != "Page"
-        || item["module_id"].as_u64()? != module
-        || item["published"] == false
+    if !matches!(
+        m["state"].as_str(),
+        Some("unlocked" | "started" | "completed")
+    ) || m["published"] == false
+    {
+        return Err(Reason::ModuleState);
+    }
+    if number(&m["items_count"]) != Some(count as u64)
+        || number(&m["id"]).is_none()
+        || number(&item["module_id"]) != number(&m["id"])
+    {
+        return Err(Reason::IncompleteModule);
+    }
+    if details["locked_for_user"].as_bool().is_none() {
+        return Err(Reason::MissingDetails);
+    }
+    if item["published"] == false
         || details["locked_for_user"] != false
         || details["hidden"] == true
         || details["locked"] == true
         || !details["lock_at"].is_null()
         || !details["lock_info"].is_null()
         || !item["mastery_paths"].is_null()
-        || (!item["completion_requirement"].is_null()
-            && item["completion_requirement"]["completed"] != true)
     {
-        return None;
+        return Err(Reason::Restricted);
     }
-    let id = item["id"].as_u64()?;
-    let gate = format!("{ORIGIN}/courses/{course}/modules/items/{id}");
-    let slug = item["page_url"].as_str()?;
-    if id == 0
-        || item["html_url"] != gate
-        || slug.is_empty()
+    if !item["completion_requirement"].is_null()
+        && item["completion_requirement"]["completed"] != true
+    {
+        return Err(Reason::Requirement);
+    }
+    let link = item["html_url"].as_str().ok_or(Reason::LinkMismatch)?;
+    let link = link.strip_suffix('/').unwrap_or(link);
+    if link != gate && Some(link) != gate.strip_prefix(ORIGIN) {
+        return Err(Reason::LinkMismatch);
+    }
+    let slug = item["page_url"].as_str().ok_or(Reason::PageMismatch)?;
+    if slug.is_empty()
         || !slug
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     {
-        return None;
+        return Err(Reason::PageMismatch);
     }
     let target = format!("{ORIGIN}/courses/{course}/pages/{slug}?module_item_id={id}");
-    module_page_redirect(&gate, &target).then_some((gate, target))
+    module_page_redirect(gate, &target)
+        .then_some(target)
+        .ok_or(Reason::PageMismatch)
 }
 
-fn links(course: &str, bytes: &[u8]) -> Option<HashMap<String, String>> {
+fn links(course: &str, bytes: &[u8]) -> Result<Links, Reason> {
     let bytes = bytes.trim_ascii_start();
     let modules: Vec<Value> =
-        serde_json::from_slice(bytes.strip_prefix(b"while(1);").unwrap_or(bytes)).ok()?;
+        serde_json::from_slice(bytes.strip_prefix(b"while(1);").unwrap_or(bytes))
+            .map_err(|_| Reason::InvalidMetadata)?;
     let mut links = HashMap::new();
-    let mut seen = HashSet::new();
     for m in modules {
         let Some(items) = m["items"].as_array() else {
             continue;
         };
-        let open = matches!(
-            m["state"].as_str(),
-            Some("unlocked" | "started" | "completed")
-        ) && m["published"] != false
-            && m["items_count"].as_u64() == Some(items.len() as u64);
         for item in items {
-            if !seen.insert(item["id"].as_u64()?) {
-                return None;
-            }
-            if open {
-                if let Some((gate, target)) = reading(course, m["id"].as_u64()?, item) {
-                    links.insert(gate, target);
-                }
-            }
+            let Some(id) = number(&item["id"]).filter(|id| *id > 0) else {
+                continue;
+            };
+            let gate = format!("{ORIGIN}/courses/{course}/modules/items/{id}");
+            let decision = reading(course, &m, item, id, items.len(), &gate);
+            links
+                .entry(gate)
+                .and_modify(|v| *v = Err(Reason::Ambiguous))
+                .or_insert(decision);
         }
     }
-    Some(links)
+    Ok(links)
 }
 
 impl Engine {
@@ -122,10 +153,12 @@ impl Engine {
         let started = Instant::now();
         {
             let mut current = self.readings.lock();
-            if current
-                .as_ref()
-                .is_some_and(|i| i.matches(r.epoch, &r.session, &account, course))
-            {
+            if current.as_ref().is_some_and(|i| {
+                i.matches(r.epoch, &r.session, &account, course)
+                    && (i.links.is_ok()
+                        || i.links == Err(Reason::MetadataPending)
+                        || i.started.elapsed() < Duration::from_secs(5))
+            }) {
                 return Some(());
             }
             *current = Some(Index {
@@ -134,56 +167,109 @@ impl Engine {
                 account: account.clone(),
                 course: course.into(),
                 started,
-                links: HashMap::new(),
+                links: Err(Reason::MetadataPending),
             });
         }
         let result = async {
-            let response = self.send(&r).await.ok()?;
-            if response.status() != 200 || deletes_session(response.headers()) {
-                return None;
+            let response = self.send(&r).await.map_err(|_| Reason::MetadataFailed)?;
+            if matches!(response.status().as_u16(), 401 | 403)
+                || deletes_session(response.headers())
+            {
+                return Err(Reason::MetadataDenied);
             }
-            let data = self.decode(&r, response, 2 * 1024 * 1024).await.ok()?;
+            if response.status() != 200 {
+                return Err(Reason::MetadataFailed);
+            }
+            let data = self
+                .decode(&r, response, 2 * 1024 * 1024)
+                .await
+                .map_err(|_| Reason::InvalidMetadata)?;
             links(course, &data.body)
         }
         .await;
         let mut current = self.readings.lock();
-        if current.as_ref()?.started != started {
+        let index = current.as_mut()?;
+        if index.started != started
+            || !index.matches(self.db.generation(), &r.session, &account, course)
+        {
             return None;
         }
-        if let Some(links) = result {
-            let index = current.as_mut()?;
-            if !index.matches(self.db.generation(), &r.session, &account, course) {
-                return None;
-            }
-            index.links = links;
-            Some(())
-        } else {
-            *current = None;
-            None
-        }
+        index.links = result;
+        index.links.is_ok().then_some(())
     }
 
+    // A live module visit may have just satisfied a must_view requirement.
+    // Discard that snapshot so the next warmup gets the server's decision.
+    pub fn after_module_visit(&self, r: &Request) {
+        let Some(course) = context(&r.route) else {
+            return;
+        };
+        let Some(item) = r
+            .route
+            .url
+            .query()
+            .and_then(|q| q.strip_prefix("module_item_id="))
+        else {
+            return;
+        };
+        let gate = format!("{ORIGIN}/courses/{course}/modules/items/{item}");
+        let mut current = self.readings.lock();
+        if current.as_ref().is_some_and(|i| {
+            i.epoch == r.epoch
+                && i.course == course
+                && i.session == r.session
+                && matches!(
+                    i.links.as_ref().ok().and_then(|links| links.get(&gate)),
+                    Some(Err(Reason::Requirement))
+                )
+        }) {
+            *current = None;
+        }
+    }
     pub fn reading_target(&self, page: &str, gate: &str, cookie: &str) -> Option<String> {
         let page = Route::classify("GET", page, None)?;
-        let course = context(&page)?;
         let session = page.scope(cookie)?;
-        let account = self.db.account(&session)?;
+        self.resolve(&page, gate, &session).ok()
+    }
+
+    // This lookup never sends a request or returns cookies to the web layer.
+    pub fn reading_for_request(&self, r: &Request, gate: &str) -> Decision {
+        if self.db.generation() != r.epoch {
+            return Err(Reason::SessionChanged);
+        }
+        self.resolve(&r.route, gate, &r.session)
+    }
+
+    fn resolve(&self, page: &Route, gate: &str, session: &str) -> Decision {
+        let course = context(page).ok_or(Reason::Context)?;
+        let account = self.db.account(session).ok_or(Reason::SessionChanged)?;
         let epoch = self.db.generation();
         let target = {
-            let current = self.readings.try_lock()?;
-            let index = current.as_ref()?;
-            if !index.matches(epoch, &session, &account, course) {
-                return None;
+            let current = self.readings.try_lock().ok_or(Reason::Busy)?;
+            let i = current.as_ref().ok_or(Reason::NoIndex)?;
+            if i.course != course {
+                return Err(Reason::Context);
             }
-            index
-                .links
-                .get(gate.strip_suffix('/').unwrap_or(gate))?
-                .clone()
+            if i.session != session || i.account != account || i.epoch != epoch {
+                return Err(Reason::SessionChanged);
+            }
+            if i.started.elapsed() >= Duration::from_secs(120) {
+                return Err(Reason::Expired);
+            }
+            i.links
+                .as_ref()
+                .map_err(|r| *r)?
+                .get(gate.strip_suffix('/').unwrap_or(gate))
+                .ok_or(Reason::ItemMissing)?
+                .clone()?
         };
-        // Only an exact previous visit qualifies. A bare page with the
-        // same slug has different navigation context and cannot stand in.
         let key = format!("{account}:GET:{target}");
-        (self.db.has_reading(&key) && self.db.generation() == epoch).then_some(target)
+        if !self.db.has_reading(&key).ok_or(Reason::Busy)? {
+            return Err(Reason::NotArchived);
+        }
+        (self.db.generation() == epoch)
+            .then_some(target)
+            .ok_or(Reason::SessionChanged)
     }
 }
 
@@ -207,9 +293,9 @@ mod tests {
     fn only_available_readings_with_no_outstanding_requirement() {
         let parse = |v: &Value| links("12", &serde_json::to_vec(v).unwrap()).unwrap_or_default();
         let mut v = fixture();
-        assert_eq!(parse(&v)[GATE], PAGE);
+        assert_eq!(parse(&v)[GATE].as_deref(), Ok(PAGE));
         v[0]["items"][0]["completion_requirement"] = json!({"type":"must_view","completed":true});
-        assert_eq!(parse(&v)[GATE], PAGE);
+        assert_eq!(parse(&v)[GATE].as_deref(), Ok(PAGE));
         for (field, value) in [
             ("type", json!("Quiz")),
             ("type", json!("Assignment")),
@@ -230,11 +316,29 @@ mod tests {
         ] {
             let mut bad = fixture();
             bad[0]["items"][0][field] = value;
-            assert!(parse(&bad).is_empty(), "{field}");
+            assert!(parse(&bad)[GATE].is_err(), "{field}");
         }
         v[0]["state"] = json!("locked");
-        assert!(parse(&v).is_empty());
-        assert!(parse(&json!([fixture()[0], fixture()[0]])).is_empty());
+        assert_eq!(parse(&v)[GATE], Err(Reason::ModuleState));
+        assert_eq!(
+            parse(&json!([fixture()[0], fixture()[0]]))[GATE],
+            Err(Reason::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn mixed_ids_and_unrelated_bad_rows_preserve_verified_links() {
+        let mut fixture = fixture();
+        fixture[0]["id"] = json!("3");
+        fixture[0]["items_count"] = json!("2");
+        let items = fixture[0]["items"].as_array_mut().unwrap();
+        items[0]["id"] = json!("47");
+        items[0]["module_id"] = json!("3");
+        items[0]["html_url"] = json!("/courses/12/modules/items/47/");
+        items.push(json!({"id":"invalid"}));
+        let parsed = links("12", &serde_json::to_vec(&fixture).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[GATE].as_deref(), Ok(PAGE));
     }
 
     #[tokio::test]
@@ -249,11 +353,14 @@ mod tests {
                 assert_eq!(headers["cookie"], COOKIE);
                 let n = calls.fetch_add(1, Relaxed);
                 async move {
-                    if n == 0 {
+                    if n < 2 {
+                        let mut data = fixture();
+                        data[0]["items"][0]["completion_requirement"] =
+                            json!({"type":"must_view","completed":n==1});
                         (
                             axum::http::StatusCode::OK,
                             [("content-type", "application/json")],
-                            format!("while(1);{}", fixture()),
+                            format!("while(1);{data}"),
                         )
                     } else {
                         (
@@ -297,11 +404,34 @@ mod tests {
         );
         assert!(a.is_some() && b.is_some());
         assert!(target().is_none());
+        let page = e
+            .prepare(
+                Route::classify("GET", PAGE, None).unwrap(),
+                COOKIE.into(),
+                Headers::new(),
+            )
+            .unwrap();
+        let from = e
+            .prepare(
+                Route::classify("GET", FROM, None).unwrap(),
+                COOKIE.into(),
+                Headers::new(),
+            )
+            .unwrap();
+        assert_eq!(e.reading_for_request(&from, GATE), Err(Reason::Requirement));
+        e.after_module_visit(&from);
+        assert_eq!(e.reading_for_request(&from, GATE), Err(Reason::Requirement));
+        e.after_module_visit(&page);
+        assert_eq!(e.reading_for_request(&from, GATE), Err(Reason::NoIndex));
+        assert_eq!(count.load(Relaxed), 1);
+        e.prepare_readings(PAGE, COOKIE.into()).await.unwrap();
+        assert_eq!(e.reading_for_request(&from, GATE), Err(Reason::NotArchived));
         archive(PAGE);
+        assert_eq!(e.reading_for_request(&from, GATE).as_deref(), Ok(PAGE));
         for _ in 0..10 {
             assert_eq!(target().as_deref(), Some(PAGE));
         }
-        assert_eq!(count.load(Relaxed), 1);
+        assert_eq!(count.load(Relaxed), 2);
         assert!(e
             .reading_target(FROM, GATE, "canvas_session=changed")
             .is_none());
@@ -318,7 +448,11 @@ mod tests {
         assert!(target().is_none());
         assert!(e.prepare_readings(FROM, COOKIE.into()).await.is_none());
         assert!(target().is_none());
-        assert_eq!(count.load(Relaxed), 2);
+        assert_eq!(count.load(Relaxed), 3);
+        assert_eq!(
+            e.reading_for_request(&from, GATE),
+            Err(Reason::MetadataDenied)
+        );
         server.abort();
     }
 }

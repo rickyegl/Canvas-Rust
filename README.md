@@ -72,7 +72,9 @@ While a course, Modules list or reading is open, Android requests the first 100 
 
 Missing or expired metadata, a new lesson, incomplete requirements, locks, quizzes, files, assignments and external tools leave navigation with Canvas. The live route also covers any modules or items omitted by the API.
 
-To test, open a reading from Modules, tap Next, then Previous and Next again. In **DevTools → Performance**, **Module route → Verified reading** and `document.modulePrepared` in copied logs mean the redirect was avoided. **Live module check** measures a normal Canvas redirect. Compare **Tap → first content** on successive visits.
+Android starts a local lookup on pointer down. The WebView only follows a verified page on a matching trusted click that Canvas has left uncancelled. A scroll or cancelled press opens nothing. If the result is late, the original link stays in place and the native WebView handler can still resolve it. When a live visit may have satisfied a requirement, the app checks the module list again before using the shortcut.
+
+To test, open a reading from Modules, tap Next, then Previous and Next again. In **DevTools → Performance**, **Module route → Verified reading** indicates a direct route. In copied logs look for `sample.moduleLookup` equal to `Prepared` or `document.modulePrepared` equal to true. **Module lookup** records the decision at tap time. For example, `Pending` means the lookup had not finished, `Requirement` means Canvas still required an action, and `NotArchived` means the exact reading was missing from SQLite. **Live module check** measures a normal Canvas redirect. Compare **Tap → first content** on successive visits.
 
 **Cache → Last refresh issue** reports the most recent background error observed during a page, using only a tier, reason and optional HTTP status. Background work can finish on a later page. A 401, session deletion or recognized login redirect prompts a sign-in check. Other errors leave the saved copy in place without asking you to log in.
 

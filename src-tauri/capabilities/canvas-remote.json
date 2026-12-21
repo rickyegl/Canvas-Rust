@@ -5,6 +5,7 @@
   "remote": { "urls": ["https://experiencia21.tec.mx/*"] },
   "windows": ["main"],
   "permissions": [
+    "allow-resolve-reading",
     "allow-graphql-swr-lookup",
     "allow-graphql-cache-store",
     "allow-get-cache-stats",
